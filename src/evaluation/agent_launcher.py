@@ -212,7 +212,7 @@ def _build_base_image(solution_dir: str, tag: str, build_timeout: float) -> None
     try:
         # 写到仓库内的临时 Dockerfile(唯一名,避免与参赛方文件冲突)。
         fd, tmp_dockerfile = tempfile.mkstemp(
-            prefix=".tomeval_runtime_", suffix=".Dockerfile", dir=solution_dir
+            prefix=".someval_runtime_", suffix=".Dockerfile", dir=solution_dir
         )
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(_default_dockerfile_text())
@@ -286,9 +286,9 @@ def launch_docker_agent(agent_config: Dict[str, Any], client: Any):
     host_port = _port_from_base_url(agent_config.get("api_url", ""), default=8100)
     build_timeout = float(agent_config.get("build_timeout", 600.0))
     # 镜像/容器名:用端口区分,避免并行评测多个 agent 撞名。
-    base_tag = f"tomeval-agent-base:{host_port}"
-    runtime_tag = f"tomeval-agent-runtime:{host_port}"
-    container_name = f"tomeval-agent-{host_port}"
+    base_tag = f"someval-agent-base:{host_port}"
+    runtime_tag = f"someval-agent-runtime:{host_port}"
+    container_name = f"someval-agent-{host_port}"
 
     # 起容器前先清掉可能残留的同名容器(上次异常退出没删干净)。
     _run(["docker", "rm", "-f", container_name], timeout=30.0, capture=True)

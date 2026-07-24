@@ -1,6 +1,6 @@
 # 评测协议（Protocol）说明
 
-ToMEval 用「协议」统一控制一次评测**怎么问、怎么采样、怎么提取答案、要不要投票**。
+SoMEval 用「协议」统一控制一次评测**怎么问、怎么采样、怎么提取答案、要不要投票**。
 在 `experiment_config.yaml` 里写一行 `protocol: <名称>` 即可，一次跑一个协议。
 
 协议的全部逻辑集中在 `src/evaluation/protocols.py`（采样参数 / system prompt / extractor）

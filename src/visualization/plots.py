@@ -2,7 +2,7 @@
 
 设计原则：**数据集无关**——只消费 results/.../metrics.json（任意经
 `hierarchical_metrics` 聚合的数据集都会产出嵌套的 `dimensions` 树），
-以及其中的 per_sample_results。任何 ToMEval 数据集都能直接出图。
+以及其中的 per_sample_results。任何 SoMEval 数据集都能直接出图。
 
 metrics 结构（见 src/evaluation/task_metrics.py）：
     avg_metrics.dimensions = {

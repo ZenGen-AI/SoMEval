@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://tomeval/agent/predict_response.schema.json",
-  "title": "ToMEval Agent Predict Response",
+  "$id": "https://someval/agent/predict_response.schema.json",
+  "title": "SoMEval Agent Predict Response",
   "description": "参赛 agent /predict 返回体。成功时带 prediction;失败时带 error;二者恰有其一。注意:prediction 的合法格式取决于【请求里的 prompt_type】,而 prompt_type 不在响应内,故本 schema 只做信封与结构级校验;按 prompt_type 的严格格式由评测框架(scripts/check_agent_conformance.py 与运行时归一化)依据它发出的 prompt_type 选取 $defs 中对应子 schema 强校验。",
   "type": "object",
   "required": ["sample_id"],

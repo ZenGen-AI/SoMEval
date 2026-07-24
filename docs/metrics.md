@@ -1,6 +1,6 @@
 # 指标体系（Metrics）
 
-本文件讲清楚 ToMEval **如何把模型的逐题判分聚合成分层指标**：一级总体准确率、二级维度、三级 / 四级嵌套子维度，以及若干任务特有的「汇总型」口径。读完应能看懂任意数据集 `results/<DS>/<model>/exp_*/metrics.json` 里的每一个数字。
+本文件讲清楚 SoMEval **如何把模型的逐题判分聚合成分层指标**：一级总体准确率、二级维度、三级 / 四级嵌套子维度，以及若干任务特有的「汇总型」口径。读完应能看懂任意数据集 `results/<DS>/<model>/exp_*/metrics.json` 里的每一个数字。
 
 - 想了解各数据集考察什么、从哪改造 → 看 [datasets.md](datasets.md)
 - 想了解四个评测协议（direct / direct_think / cot / del_tom）→ 看 [protocols.md](protocols.md)

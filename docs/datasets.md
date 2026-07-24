@@ -1,6 +1,6 @@
 # 数据集总览（Datasets）
 
-本文件介绍 ToMEval 当前内置的 **19 个数据集**：它们各自考察什么能力、从哪个原始数据集**改造**而来、以及框架**如何评测**它们。
+本文件介绍 SoMEval 当前内置的 **19 个数据集**：它们各自考察什么能力、从哪个原始数据集**改造**而来、以及框架**如何评测**它们。
 
 - 想新增一个数据集 → 看 [add_new_dataset.md](add_new_dataset.md)
 - 想了解四个评测协议（direct / direct_think / cot / del_tom）→ 看 [protocols.md](protocols.md)

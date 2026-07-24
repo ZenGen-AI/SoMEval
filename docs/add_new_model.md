@@ -1,6 +1,6 @@
 # 新增模型测试指南
 
-本指南介绍如何在 ToMEval 框架中使用新模型进行评测，以及评测后如何查看结果。
+本指南介绍如何在 SoMEval 框架中使用新模型进行评测，以及评测后如何查看结果。
 
 ## 目录
 
@@ -19,7 +19,7 @@
 
 ## 概述
 
-ToMEval 支持任何兼容 OpenAI API 的模型（包括本地 vLLM、DeepSeek、OpenAI、通义千问等）。
+SoMEval 支持任何兼容 OpenAI API 的模型（包括本地 vLLM、DeepSeek、OpenAI、通义千问等）。
 
 测试新模型只需：
 
@@ -33,7 +33,7 @@ ToMEval 支持任何兼容 OpenAI API 的模型（包括本地 vLLM、DeepSeek�
 
 ## 步骤 1：配置 experiment_config.yaml
 
-`experiment_config.yaml` 位于 ToMEval 根目录，是所有实验的统一配置文件。
+`experiment_config.yaml` 位于 SoMEval 根目录，是所有实验的统一配置文件。
 
 ```yaml
 # ============================
@@ -85,7 +85,7 @@ figures_path: figures           # visualize 阶段出图根目录
 ### 运行全部数据集
 
 ```bash
-cd /path/to/ToMEval
+cd /path/to/SoMEval
 python run_eval.py
 ```
 
@@ -214,7 +214,7 @@ for f in glob.glob('results/*/*/exp_*/metrics.json'):
 评测完成后，使用 `report/` 下的脚本生成对比表格：
 
 ```bash
-cd /path/to/ToMEval
+cd /path/to/SoMEval
 
 # 4.1 生成各数据集详细表格（写入 tables/ 目录）
 python report/generate_dataset_tables.py
@@ -282,7 +282,7 @@ protocol: cot          # 采样参数由协议决定
 ```
 
 ```bash
-export DEEPSEEK_API_KEY="sk-xxx"
+export DEEPSEEK_API_KEY="<API_KEY>"
 python run_eval.py
 ```
 
@@ -298,7 +298,7 @@ protocol: cot          # 采样参数由协议决定
 ```
 
 ```bash
-export OPENAI_API_KEY="sk-xxx"
+export OPENAI_API_KEY="<API_KEY>"
 python run_eval.py
 ```
 
