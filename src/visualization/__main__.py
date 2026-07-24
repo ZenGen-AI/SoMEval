@@ -25,7 +25,7 @@ def _label_for(path: str) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="ToMEval 通用评测可视化")
+    parser = argparse.ArgumentParser(description="SoMEval 通用评测可视化")
     parser.add_argument("--results", nargs="+", required=True,
                         help="一个或多个 results 实验目录或 metrics.json 路径")
     parser.add_argument("--out", default="figures", help="图片输出目录")

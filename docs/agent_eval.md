@@ -1,12 +1,12 @@
 # 智能体(Agent)评测对接指南
 
-本文定义 ToMEval 对**智能体(Agent)**的评测接口:参赛方需交付的 HTTP 服务契约、输入输出格式、错误处理与启动方式。
+本文定义 SoMEval 对**智能体(Agent)**的评测接口:参赛方需交付的 HTTP 服务契约、输入输出格式、错误处理与启动方式。
 
 - 设计动机与内部实现:见 [agent_eval_plan.md](agent_eval_plan.md)
 - 数据集说明:见 [datasets.md](datasets.md)
 - 普通模型(非 Agent)评测的四个协议:见 [protocols.md](protocols.md)
 
-术语:下文以「框架」指代 ToMEval 评测框架(负责出题与判分),以「Agent」指代参赛方交付的 HTTP 服务(负责答题)。
+术语:下文以「框架」指代 SoMEval 评测框架(负责出题与判分),以「Agent」指代参赛方交付的 HTTP 服务(负责答题)。
 
 ---
 
@@ -49,7 +49,7 @@ def predict(sample: dict, model: dict) -> str | list:
     ...
 ```
 
-`solution.py` 自带开箱即用的**单轮 baseline**,并附 `selftest.py` + 模拟模型供本地自测。参赛方交付整个仓库(根目录含 `solution.py`)。详见 `agents/template/README.md`(那份文档面向参赛方,不含 ToMEval 字样)。
+`solution.py` 自带开箱即用的**单轮 baseline**,并附 `selftest.py` + 模拟模型供本地自测。参赛方交付整个仓库(根目录含 `solution.py`)。详见 `agents/template/README.md`(那份文档面向参赛方,不含 SoMEval 字样)。
 
 #### 环境声明(可选:交 Dockerfile / requirements.txt)
 
@@ -70,7 +70,7 @@ SOLUTION_DIR=agents/template PORT=8100 python agents/server.py
 # 另开一个终端验证(model 凭证随请求下发):
 curl -s localhost:8100/predict -d '{"sample_id":"t1","prompt_type":"mcq_single",
   "lang":"en","story":"...","question":"...","options":{"A":"foo","B":"bar"},
-  "model":{"api_url":"https://.../v1","api_key":"sk-...","model_name":"qwen3-8b"}}'
+  "model":{"api_url":"https://.../v1","api_key":"<API_KEY>","model_name":"qwen3-8b"}}'
 ```
 
 实际评测中,上述 `SOLUTION_DIR` 与端口由 `experiment_config_agent.yaml` 的 `agent.solution_dir` / `agent.api_url` 指定,框架自动拉起、探活、评完关闭(见 §4)。
@@ -140,7 +140,7 @@ curl -s localhost:8100/predict -d '{"sample_id":"t1","prompt_type":"mcq_single",
 调用模型的连接信息**随每条 `/predict` 请求体的 `model` 字段下发**(不再走环境变量,也没有代理):
 
 ```json
-"model": {"api_url": "https://.../v1", "api_key": "sk-...", "model_name": "qwen3-8b"}
+"model": {"api_url": "https://.../v1", "api_key": "<API_KEY>", "model_name": "qwen3-8b"}
 ```
 
 该后端是我们部署的**统一 model**(所有参赛方相同),用标准 OpenAI 客户端照常调用即可。效率仅作记录、不计入排名,请合理使用模型。
@@ -181,7 +181,7 @@ def call_model(sample):
   "story": "James entered the attic. Ava ...",
   "question": "Where does James think that Ava searches for the pants?",
   "options": {"A": "treasure_chest", "B": "crate"},
-  "model": {"api_url": "https://.../v1", "api_key": "sk-...", "model_name": "qwen3-8b"}
+  "model": {"api_url": "https://.../v1", "api_key": "<API_KEY>", "model_name": "qwen3-8b"}
 }
 ```
 

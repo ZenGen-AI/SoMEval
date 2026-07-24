@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://tomeval/agent/predict_request.schema.json",
-  "title": "ToMEval Agent Predict Request",
+  "$id": "https://someval/agent/predict_request.schema.json",
+  "title": "SoMEval Agent Predict Request",
   "description": "评测框架 POST 给参赛 agent /predict 的单条样本。绝不包含正确答案。",
   "type": "object",
   "required": ["sample_id", "prompt_type", "lang", "story", "question", "model"],

@@ -1,14 +1,12 @@
-# ToMEval 使用说明
+# SoMEval 使用说明
 
-面向心智理论（Theory-of-Mind）及相关社会认知基准的标准化 QA **评测 + 数据治理**框架。
+面向心智理论（Theory-of-Mind）及相关社会认知基准的标准化 QA **代码评测框架**。
 
-围绕三条流水线，配合一套报告工具，全部用根目录的 `python run_*.py` 一键驱动，配置即用、无需改代码：
+框架提供模型预测、自动判分、指标聚合、可视化和报告生成能力，全部用根目录的 `python run_*.py` 一键驱动，配置即用、无需改代码：
 
 | 流水线 | 入口 | 配置 | 作用 |
 |---|---|---|---|
 | **评测** | `python run_eval.py` | `experiment_config.yaml` | 对模型在各数据集上跑预测 → 判分 → 出图 |
-| **数据质量评估** | `python run_filter.py` | `filter/config.yaml` | 用决策树（pass@k / 可回答性 / shortcut）评估并自动修复数据 |
-| **数据合成** | `python run_feedback.py` | `feedback/config.yaml` | 从模型 bad case 诊断薄弱维度 → 合成新训练数据 |
 | 报告 | `python report/generate_*.py` | `report/tables_config.yaml` | 把评测结果汇总成 Markdown 表格 / HTML 报告 |
 
 ---
@@ -25,8 +23,6 @@
   - [第四步：可视化出图](#第四步可视化出图)
   - [第五步：生成对比表格](#第五步生成对比表格)
   - [接入不同模型](#接入不同模型)
-- [二、数据质量评估 `run_filter.py`](#二数据质量评估-run_filterpy)
-- [三、数据合成 `run_feedback.py`](#三数据合成-run_feedbackpy)
 - [仓库结构](#仓库结构)
 - [新增数据集 / 模型](#新增数据集--模型)
 - [常见问题](#常见问题)
@@ -210,20 +206,20 @@ results/
 
 ```bash
 python3 scripts/sync_to_tomresults.py \
-  --tomresults-dir /Users/weihao/Desktop/ToMResults \
+  --tomresults-dir /path/to/ToMResults \
   --dataset SoMBench \
   --model qwen3-8b \
-  --results-root /Users/weihao/Desktop/ToMEval/results
+  --results-root /path/to/SoMEval/results
 ```
 
 默认情况下，如果目标仓库中同一模型 / 数据集的 `run_timestamp` 已经相同或更新，脚本会跳过同步；需要强制覆盖时加 `--force`：
 
 ```bash
 python3 scripts/sync_to_tomresults.py \
-  --tomresults-dir /Users/weihao/Desktop/ToMResults \
+  --tomresults-dir /path/to/ToMResults \
   --dataset SoMBench \
   --model qwen3-8b \
-  --results-root /Users/weihao/Desktop/ToMEval/results \
+  --results-root /path/to/SoMEval/results \
   --force
 ```
 
@@ -231,10 +227,10 @@ python3 scripts/sync_to_tomresults.py \
 
 ```bash
 python3 scripts/sync_to_tomresults.py \
-  --tomresults-dir /Users/weihao/Desktop/ToMResults \
+  --tomresults-dir /path/to/ToMResults \
   --dataset SoMBench \
   --model qwen3-8b \
-  --results-root /Users/weihao/Desktop/ToMEval/results \
+  --results-root /path/to/SoMEval/results \
   --git-branch \
   --commit \
   --push
@@ -246,10 +242,10 @@ python3 scripts/sync_to_tomresults.py \
 
 ```bash
 python3 scripts/sync_to_tomresults.py \
-  --tomresults-dir /Users/weihao/Desktop/ToMResults \
+  --tomresults-dir /path/to/ToMResults \
   --dataset SoMBench \
   --model qwen3-8b \
-  --results-root /Users/weihao/Desktop/ToMEval/results \
+  --results-root /path/to/SoMEval/results \
   --force \
   --git-branch \
   --commit \
@@ -260,10 +256,10 @@ python3 scripts/sync_to_tomresults.py \
 
 ```bash
 GITHUB_TOKEN=<your_token> python3 scripts/sync_to_tomresults.py \
-  --tomresults-dir /Users/weihao/Desktop/ToMResults \
+  --tomresults-dir /path/to/ToMResults \
   --dataset SoMBench \
   --model qwen3-8b \
-  --results-root /Users/weihao/Desktop/ToMEval/results \
+  --results-root /path/to/SoMEval/results \
   --git-branch \
   --commit \
   --push \
@@ -357,117 +353,12 @@ protocol: cot
 
 ---
 
-## 二、数据质量评估 `run_filter.py`
-
-`filter/` 是**数据质量评估 + 自动修复**流水线，用决策树逐层筛查训练数据里的低质题（太简单 / 无法回答 / 可走捷径），并迭代修复。
-
-**评估链路（逐层缩小检测范围，省 token）：**
-
-1. **pass@k**：用一个**弱模型**对每条样本独立预测 `pass_k` 次（默认 3）。全过 → `easy`（太简单）；全错 → 待定；部分过 → 进入下一层。
-2. **可回答性**：用**强模型**判断 partial / 全错的样本是否自洽、答案是否唯一。判 false → `bad`。
-3. **shortcut 三维探测**：对 partial 且可回答的样本，分别去掉故事 / 问题 / 选项各试 `shortcut_k` 次，看是否仍能蒙对。命中 → `shortcut`。
-4. **决策树打标 + 修复**：综合上面结果给标签（`easy/hard/medium/shortcut/bad/unfixable`），对 `easy/bad/shortcut` 自动修复并迭代（最多 `max_iter` 轮，仍修不好记 `unfixable`）。
-5. **finalize**：把所有轮次里的 `hard + medium` 合并成最终训练集。
-
-### 配置 `filter/config.yaml`
-
-```yaml
-datasets: [BigToM, EmoBench, FanToM, HiToM, SocialIQA, ToMBench]
-
-models:
-  strong:                  # 强模型：可回答性判断 + 修复
-    model_name: deepseek-v4-flash
-    api_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-    api_key: <YOUR_API_KEY>
-    max_tokens: 8192
-  simple:                  # 弱模型：pass@k 评估
-    model_name: qwen3-8b
-    api_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-    api_key: <YOUR_API_KEY>
-    max_tokens: 8192
-
-paths:
-  input_root: train_datasets      # 输入：train_datasets/<数据集>/*.parquet
-  output_root: filter_output      # 输出根目录
-
-pass_k: 3                  # pass@k 的 k
-shortcut_k: 3             # shortcut 每维试探次数（独立于 pass_k）
-
-# 阶段开关（按需关闭，优雅降级）
-passk_enabled: true          # false = 跳过难度分桶，全部按 partial 走
-answerability_enabled: true  # false = 跳过可回答性，假设全部可回答
-shortcut_enabled: true       # false = 跳过 shortcut，假设全部非 shortcut
-repair_enabled: true         # false = 只评估打标，不修复 / 不迭代
-max_iter: 2               # 修复迭代上限（含第一轮）
-```
-
-### 运行
-
-```bash
-python run_filter.py          # 无命令行参数，全部从 filter/config.yaml 读
-```
-
-输出落在 `filter_output/`：各数据集的逐轮评估明细、`final/train_set.parquet`（最终训练集），以及顶层 `SUMMARY_REPORT.md` 汇总报告。详见 [filter/README.md](filter/README.md)。
-
----
-
-## 三、数据合成 `run_feedback.py`
-
-`feedback/` 是**数据合成**流水线：分析模型的错题，诊断薄弱的认知维度，针对性地合成新训练数据。
-
-**四个阶段：**
-
-1. **load**：从 `results/<数据集>/<模型>/exp_*/prediction.jsonl` 收集多个模型的 bad case 并集，按维度分层采样。
-2. **diagnose**：按能力维度分组错题，让 LLM 总结常见错误模式、认知操作、建议的合成主题，产出诊断报告。
-3. **synth**：依据诊断报告调用 LLM 生成新题目（输出与训练数据 parquet 同构）。
-4. **dedupe**：用 MinHash LSH 过滤掉与**测试集**相似的样本（防泄漏）以及内部重复，写出最终 parquet。
-
-### 配置 `feedback/config.yaml`
-
-```yaml
-stage: all                # all / load / diagnose / synth / dedupe
-predictions_root: results # bad case 来源（ToMEval 评测结果）
-output_path: feedback_output
-max_bad_cases: 0          # 每数据集最多收集的 bad case 数（0=不限）
-
-synthesis_model:          # 合成用的模型（建议强模型）
-  model_name: deepseek-v4-flash
-  api_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-  api_key: <YOUR_API_KEY>
-
-leakage_guard:            # LSH 防泄漏守门员
-  test_root: datasets
-  threshold: 0.6          # 与测试集相似度阈值
-  internal_threshold: 0.85
-
-synthesis_datasets:       # 要合成哪些数据集、各合成多少
-  - name: ToMBench
-    target_samples: 50
-    samples_per_report: 5
-    models:
-      - name: Qwen3-8B
-        exp: ~            # ~ = 自动取最新 exp_* 目录
-```
-
-### 运行
-
-```bash
-python run_feedback.py                          # 用默认 feedback/config.yaml
-python run_feedback.py --config feedback/config.yaml   # 指定配置
-```
-
-最终合成数据落在 `feedback_output/`（清洗后的 parquet）+ `SUMMARY.md` 汇总。可改 `stage` 单独跑某一阶段。详见 [feedback/README.md](feedback/README.md)。
-
----
-
 ## 仓库结构
 
 ```text
-ToMEval/
+SoMEval/
 ├── experiment_config.yaml     # 评测配置
 ├── run_eval.py                # 评测入口
-├── run_filter.py              # 数据质量评估入口
-├── run_feedback.py            # 数据合成入口
 ├── requirements.txt
 ├── src/
 │   ├── evaluation/            # 评测核心
@@ -486,9 +377,6 @@ ToMEval/
 │   └── visualization/         # 数据集无关出图
 ├── tasks/<数据集>/            # 各数据集入口：config.yaml / run.py / metrics.py（可选 prompt.py 复刻原论文 prompt）
 ├── datasets/                  # 标准化后的测试数据集（parquet）
-├── train_datasets/            # 训练数据集（filter 的输入）
-├── filter/                    # 数据质量评估流水线（config.yaml / pipeline.py / eval/ / repair/）
-├── feedback/                  # 数据合成流水线（config.yaml / stage1~4 / prompts.py）
 ├── report/                    # 报告生成（generate_dataset_tables / summary / html_report）
 ├── results/                   # 评测结果
 ├── figures/                   # 可视化输出
@@ -534,5 +422,3 @@ ToMEval/
 | [docs/add_new_dataset.md](docs/add_new_dataset.md) | 如何新增数据集（含开放题 `open_judge` 配置） |
 | [docs/add_new_model.md](docs/add_new_model.md) | 如何接入新模型、查看结果、生成报告 |
 | [docs/generate_tables.md](docs/generate_tables.md) / [docs/generate_summary.md](docs/generate_summary.md) | 报告表格生成 |
-| [filter/README.md](filter/README.md) | 数据质量评估流水线细节 |
-| [feedback/README.md](feedback/README.md) | 数据合成流水线细节 |
