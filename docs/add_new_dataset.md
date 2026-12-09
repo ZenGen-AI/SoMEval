@@ -55,8 +55,10 @@ If the dataset has open questions (`wrong_answers: []`), pick how they are grade
 
 - `f1` — no judge model; token/char F1 vs `correct_answers`, binarized by `f1_threshold` (default 0.5).
 - `llm_simple` — **default**; a binary LLM judge (needs a `judge1` model).
-- `rubric` — dataset-provided rubric prompts score a total; needs `judge1` (optional `judge2` averaged),
-  a `rubric` block (`prompts_file` / `key_field` / `max_score`) and `open_threshold`.
+- `rubric` — dataset-provided rubric prompts score a total; supports versioned presets via `judge_version`
+  (`v2` default: `claude-opus-5-5` + `deepseek-v4.1-flash`, `avg >= 7.5`; `v1` legacy: `gpt-6-astra` +
+  `claude-opus-5-5`, `avg >= 7.0`), or explicit manual overrides via `judge1` / `judge2` / `open_threshold`,
+  plus a `rubric` block (`prompts_file` / `key_field` / `max_score`).
 
 Judge models are configured **here** (per dataset), not in `experiment_config.yaml`. Example (rubric, as used by SoMBench):
 
@@ -65,19 +67,17 @@ dataset: MyDataset
 path: MyDataset/test
 
 open_judge: rubric
-open_threshold: 7.0
+judge_version: v2                    # v2 (default, >= 7.5) | v1 (legacy, >= 7.0)
+# open_threshold: 7.5                # optional manual override
 rubric:
   prompts_file: judge_prompts.json   # relative to this dir; {key: {prompt}}
   key_field: dim                     # pick per-key prompt by meta.<key_field>
   max_score: 10
 
-judge1:                              # required for llm_simple / rubric
-  model_name: qwen3-8b
-  api_key: ${DASHSCOPE_API_KEY}
-  api_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-  # 云端约束：thinking 开启只支持流式，judge 走非流式 → 关闭；dashscope qwen3 上限 8192
-  enable_thinking: false
-  max_tokens: 8192
+judge:                               # shared credentials for preset judges
+  api_key: ${SOMBENCH_JUDGE_API_KEY}
+  api_url: ${SOMBENCH_JUDGE_API_URL}
+  max_workers: 8
 ```
 
 ### `run.py`

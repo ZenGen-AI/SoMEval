@@ -104,7 +104,7 @@ avg_metrics
 - **SoMBench `q4_score`**：Q4 开放分析题的 rubric 平均分，量程 **0–`max_score`**（默认 10）。`overall` = 全部 Q4 均分，其余 split 按三级维度 `meta.dim` 分组。
 - **FictionalQA `grading.blind`**：无上下文盲评的均分。
 
-> **0–10 与 0–1 的约定**：rubric **只在评测/judge 阶段按 10 分制计算**（满分 `max_score`=10，`open_threshold`=7 判过），`judge_score`、`q4_score` 都按原始 0–10 分存进 `metrics.json`。下游凡需要 0–1 口径的场合（与其它准确率同图、跨数据集汇总、归一对比），**统一除以 `max_score` 归一**即可：`q4_norm = q4_score / 10`。换言之，存储保留满分制以免精度损失与语义丢失，归一是消费侧的一步显式换算。
+> **0–10 与 0–1 的约定**：rubric **只在评测/judge 阶段按 10 分制计算**（满分 `max_score`=10，`v2` 默认 `open_threshold`=7.5 判过，`v1` 历史兼容为 7.0），`judge_score`、`q4_score` 都按原始 0–10 分存进 `metrics.json`。下游凡需要 0–1 口径的场合（与其它准确率同图、跨数据集汇总、归一对比），**统一除以 `max_score` 归一**即可：`q4_norm = q4_score / 10`。换言之，存储保留满分制以免精度损失与语义丢失，归一是消费侧的一步显式换算。
 >
 > ⚠️ 注意：当前 `plots.py` 的 `iter_dimension_nodes` 出图路径会把 `q4_score` 当普通准确率维度、走写死 `ylim(0, 1)` 的柱状图，0–10 分的柱子会顶破 y 轴。出图前对这类维度先 `/max_score` 归一（或单独走 `plot_score_group` 的自适应 y 轴）即可，**表格层 `flatten_payload_dimensions` 按原值如实摊出、不受影响**。
 
@@ -118,7 +118,7 @@ MCQ 走 `\boxed{}` 规则提取判分；open 题没有干扰项，按数据集 `
 |------|:---:|------|------|------|
 | `f1` | 否 | token / 字符级 F1 对比参考答案，过阈值算对 | `f1_threshold`，默认 **0.5** | ExploreToM · FictionalQA · SocialBench · ToMChallenges |
 | `llm_simple` | 是（judge1） | 二元 LLM judge，参照式输出 is_correct | — | （当前无） |
-| `rubric` | 是（judge1[+2]） | 数据集 rubric prompt 打总分，多 judge 取平均，过阈值算对 | `open_threshold`，默认 **7.0** | SoMBench（满分 10） |
+| `rubric` | 是（judge1[+2]） | 数据集 rubric prompt 打总分，多 judge 取平均，过阈值算对 | `open_threshold`（`v2` 默认 **7.5**，`v1` 历史兼容 **7.0**） | SoMBench（满分 10） |
 
 判分模式是**数据集答案格式的内在属性**（短答案→f1、社会认知长答案→rubric），所以配置放在数据集侧而非全局。
 

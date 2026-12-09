@@ -49,6 +49,17 @@ def extract_json(text: str) -> Optional[Dict[str, Any]]:
         except json.JSONDecodeError:
             continue
 
+    # 尝试 4: 提取最外层 {...}（兼容字段值内含花括号的情况）
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        try:
+            parsed = json.loads(text[first_brace : last_brace + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
     return None
 
 
@@ -84,18 +95,20 @@ def format_schema_for_prompt(response_object: Type[BaseModel]) -> str:
     return "\n".join(lines)
 
 
-def build_extra_body(top_k: int, enable_thinking: bool) -> Dict[str, Any]:
+def build_extra_body(top_k: Optional[int], enable_thinking: Optional[bool]) -> Dict[str, Any]:
     """构建 API 调用的 extra_body 参数。
 
     Args:
-        top_k: Top-k 采样参数
-        enable_thinking: 是否启用思考模式
+        top_k: Top-k 采样参数（None 时不下发，兼容不支持 top_k 的端点）
+        enable_thinking: 是否启用思考模式（仅显式 False 时下发关闭标记）
 
     Returns:
         extra_body 字典
     """
-    extra_body: Dict[str, Any] = {"top_k": top_k}
-    if not enable_thinking:
+    extra_body: Dict[str, Any] = {}
+    if top_k is not None:
+        extra_body["top_k"] = top_k
+    if enable_thinking is False:
         extra_body["enable_thinking"] = False
         extra_body["chat_template_kwargs"] = {"enable_thinking": False}
     return extra_body

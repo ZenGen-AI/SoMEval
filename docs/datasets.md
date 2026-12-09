@@ -201,7 +201,7 @@
 - **能力**：社会规范 / 文化理解，一条样本含四种题：
   - Q1 单选（`mcq_single`）、Q2 不定项（`mcq_multi`）、Q3 多个"是/否/无法确定"判断子项（每子项 `mcq_single`）、**Q4 开放分析长答（`open`）**。
 - **改造**（`convert_sombench.py`）：各源合并、Q1–Q4 展开为独立行；按 `(源文件, review_pass, variant)` 声明数据源；兼容两种源格式 —— inline（原版，答案内联在 `题目`）与 brief（审核版，答案在 `answer_key`），以及 `题目` 的 list/dict 形态；brief 缺失的 `length_mode` 按 `(task_id, sample_idx, perspective)` 从原版回填（hardest 自带 length_mode）；`meta.variant` 进 id 避免 base/hardest 同样本碰撞；`meta.review_pass` 标记审核状态，供 `qualified` 二级指标只在已审核样本上重算；`meta` 固定 keyset 保证 parquet schema 一致。base 三个 brief 源为本地临时文件（gitignore），运行时若 base 源缺失但已有既有 parquet，脚本会从既有 parquet 复用 `variant=base` 行以保证全量不丢。
-- **判分**：Q1–Q3 规则；**Q4 走 rubric LLM judge**（`open_judge: rubric`）：按 `meta.dim` 选 `q4_judge_prompts.json` 里的专属评分 prompt，judge 给 0–10 总分（D1–D5 各 0–2），平均分 ≥ `open_threshold`(7.0) 记为正确；可选 `judge2` 双 judge 取平均。judge 模型在 `tasks/SoMBench/config.yaml` 的 `judge1/judge2` 段配置，与被测模型解耦。
+- **判分**：Q1–Q3 规则；**Q4 走 rubric LLM judge**（`open_judge: rubric`）：按 `meta.dim` 选 `q4_judge_prompts.json` 里的专属评分 prompt（含故事背景上下文），双 judge 给 0–10 总分（D1–D5 各 0–2）取平均。默认采用 **`v2` 预设**（`claude-opus-5-5` + `deepseek-v4.1-flash`，平均分 ≥ `7.5` 记为正确），亦保留 **`v1` 历史预设**（`gpt-6-astra` + `claude-opus-5-5`，平均分 ≥ `7.0`）供历史复现，可在 `tasks/SoMBench/config.yaml`、`experiment_config.yaml` 或 CLI `--judge-version` 切换（亦可显式配置 `judge1`/`judge2`/`open_threshold` 覆盖）。
 
 ---
 

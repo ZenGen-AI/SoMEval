@@ -37,6 +37,14 @@ def find_latest_experiment_dir(dataset_name: str, model_name: str, results_path:
     return candidates[-1]
 
 
+def _strip_connection_secrets(mapping: Dict[str, Any]) -> Dict[str, Any]:
+    cleaned = dict(mapping)
+    cleaned.pop("api_key", None)
+    cleaned.pop("api_url", None)
+    cleaned.pop("base_url", None)
+    return cleaned
+
+
 def save_config(
     output_dir: Path,
     dataset_config: Dict[str, Any],
@@ -50,18 +58,21 @@ def save_config(
 
     # experiment_config 的 llm_config 脱敏。
     if "llm_config" in config_data["experiment_config"]:
-        cleaned = dict(config_data["experiment_config"]["llm_config"])
-        cleaned.pop("api_key", None)
-        cleaned.pop("api_url", None)
-        config_data["experiment_config"]["llm_config"] = cleaned
+        config_data["experiment_config"]["llm_config"] = _strip_connection_secrets(
+            config_data["experiment_config"]["llm_config"]
+        )
 
     # judge 参数现在落在 dataset_config(config.yaml)，同样剥掉密钥/地址。
-    for section in ("judge1", "judge2"):
+    for section in ("judge", "judge1", "judge2"):
         if isinstance(config_data["dataset_config"].get(section), dict):
-            cleaned = dict(config_data["dataset_config"][section])
-            cleaned.pop("api_key", None)
-            cleaned.pop("api_url", None)
-            config_data["dataset_config"][section] = cleaned
+            config_data["dataset_config"][section] = _strip_connection_secrets(
+                config_data["dataset_config"][section]
+            )
+    if isinstance(config_data["dataset_config"].get("judges"), list):
+        config_data["dataset_config"]["judges"] = [
+            _strip_connection_secrets(item) if isinstance(item, dict) else item
+            for item in config_data["dataset_config"]["judges"]
+        ]
 
     (output_dir / "config.json").write_text(
         json.dumps(config_data, ensure_ascii=False, indent=2),

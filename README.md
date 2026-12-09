@@ -120,7 +120,32 @@ figures_path: figures        # visualize 阶段出图根目录
 > **关键点**
 > - `model_name` 决定结果存哪个目录，不同模型必须用不同名称。
 > - **温度 / max_tokens / 是否思考 / 重复次数（= 协议的 n_samples）全部由 `protocol` 决定**，`llm` 段只保留连接信息，避免手动设错。各协议的参数与 prompt 详见 [docs/protocols.md](docs/protocols.md)。
-> - 选择题走规则判分（提取 `\boxed{}` 比对字母），**不需要 judge 模型**。开放题的判分方式由**数据集自己**在 `tasks/<数据集>/config.yaml` 的 `open_judge` 字段选择（`f1` / `llm_simple` / `rubric`），需要 judge 模型时在同一文件里配 `judge1`/`judge2`，与被测模型解耦。详见 [docs/add_new_dataset.md](docs/add_new_dataset.md)。
+> - 选择题走规则判分（提取 `\boxed{}` 比对字母），**不需要 judge 模型**。开放题的判分方式由**数据集自己**在 `tasks/<数据集>/config.yaml` 的 `open_judge` 字段选择（`f1` / `llm_simple` / `rubric`），需要 judge 模型时在同一文件里配 `judge` / `judge1` / `judge2`，与被测模型解耦。详见 [docs/add_new_dataset.md](docs/add_new_dataset.md)。
+
+#### SoMBench Q4 开放题裁判版本（`v2` 默认 vs `v1` 历史兼容）
+
+SoMBench 的 Q4 开放分析题采用 story-aware rubric 双裁判取均分，支持通过 `judge_version` 切换预设版本：
+
+| 版本 | 裁判组合（`judge_models`） | 通过阈值（`pass_threshold`） | 说明 |
+|---|---|---|---|
+| **`v2`（默认）** | `claude-opus-5-5` + `deepseek-v4.1-flash` | `avg >= 7.5` | 默认版本；`deepseek-v4.1-flash` 自动使用 `max_tokens=24576`、`timeout=420s` 以容纳长推理 token |
+| **`v1`（历史兼容）** | `gpt-6-astra` + `claude-opus-5-5` | `avg >= 7.0` | 保留用于复现历史评测口径 |
+
+切换与配置方式：
+
+```bash
+# 默认使用 v2（claude-opus-5-5 + deepseek-v4.1-flash，avg >= 7.5）
+python run_eval.py
+
+# 通过 CLI 切换到 v1 历史预设（同样适用于 tasks/SoMBench/run.py）
+python run_eval.py --judge-version v1
+python tasks/SoMBench/run.py --judge-version v1
+```
+
+- **配置切换**：也可在 `experiment_config.yaml` 或 `tasks/SoMBench/config.yaml` 中设置 `judge_version: v1`（优先级：CLI `--judge-version` > `experiment_config.yaml` > `tasks/SoMBench/config.yaml` > 默认 `v2`）。
+- **凭证环境变量**：优先读取每裁判配置 / `SOMBENCH_JUDGE{1,2}_API_{KEY,URL}`，回退到共享 `SOMBENCH_JUDGE_API_{KEY,URL}`，再回退到标准 `OPENAI_API_KEY` / `OPENAI_BASE_URL`。
+- **手动覆盖**：在 `tasks/SoMBench/config.yaml` 中显式设置 `open_threshold`、`judge1`/`judge2` 或 `judges` 时，仍以显式配置为准。
+- **结果追溯**：每次判分都会在 `metrics.json`（`judge_metadata`）与 `detailed_metrics.jsonl` 中记录 `judge_version`、`judge_models` 和 `pass_threshold`。
 
 ### 第二步：运行评测
 

@@ -161,17 +161,27 @@ def run_metric_stage(
     protocol = (records[0].get("protocol") if records else None) or experiment_config.get("protocol")
 
     # MCQ 题走 \boxed{} 提取规则判分，只有存在 open 题时才需要按 open_judge 模式建上下文。
-    # open_judge 模式 + judge1/rubric 参数来自本数据集 config.yaml。
+    # open_judge 模式 + judge/rubric 参数来自本数据集 config.yaml。
     from .open_judge import DEFAULT_OPEN_JUDGE, build_open_ctx
     open_mode = task_config.get("open_judge", DEFAULT_OPEN_JUDGE)
     has_open = any(record["prompt_type"] == "open" for record in records)
     if has_open:
         task_dir = Path(f"tasks/{task_config['dataset']}")
-        open_ctx = build_open_ctx(task_config, open_mode, task_dir=task_dir)
-        logger.info(f"Open QA judging: mode={open_mode} (judge_clients={len(open_ctx.judge_clients)}).")
+        open_ctx = build_open_ctx(
+            task_config,
+            open_mode,
+            task_dir=task_dir,
+            judge_version=experiment_config.get("judge_version"),
+        )
+        logger.info(
+            f"Open QA judging: mode={open_mode}, version={open_ctx.judge_version}, "
+            f"judges={open_ctx.judge_models}, pass_threshold={open_ctx.threshold}."
+        )
     else:
         open_ctx = None
         logger.info("All records are MCQ: rule-based grading via \\boxed{} extraction, open judge skipped.")
+
+    judge_metadata = open_ctx.metadata() if open_ctx is not None else None
 
     # del_tom:把同一 sample 的多次 repeat 折叠成「每样本一条」后多数投票，单次聚合。
     from .protocols import is_voting_protocol
@@ -185,7 +195,7 @@ def run_metric_stage(
             f"✓ Voted: Accuracy={metrics['accuracy']:.4f}, "
             f"Correct={metrics['correct']}/{metrics['total']}"
         )
-        metrics_path = save_metrics(output_dir, all_metrics)
+        metrics_path = save_metrics(output_dir, all_metrics, judge_metadata=judge_metadata)
         logger.info(f"\n✓ Saved metrics to: {metrics_path}")
         logger.info("=" * 80 + "\n")
         return metrics_path
@@ -237,7 +247,7 @@ def run_metric_stage(
             f"Correct={metrics['correct']}/{metrics['total']}"
         )
 
-    metrics_path = save_metrics(output_dir, all_metrics)
+    metrics_path = save_metrics(output_dir, all_metrics, judge_metadata=judge_metadata)
     logger.info(f"\n✓ Saved metrics to: {metrics_path}")
     logger.info("=" * 80 + "\n")
     return metrics_path
@@ -275,12 +285,22 @@ def run_visualize_stage(
 def run_standardized_qa_task(config_path: str) -> None:
     task_config = load_task_config(config_path)
 
+    from .open_judge import RUBRIC_JUDGE_VERSIONS
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--experiment-config", default="experiment_config.yaml")
     parser.add_argument("--exp-dir", default=None)
+    parser.add_argument(
+        "--judge-version",
+        choices=RUBRIC_JUDGE_VERSIONS,
+        default=None,
+        help="Override rubric open-judge preset version (v2 default, v1 legacy).",
+    )
     args = parser.parse_args()
 
     experiment_config = runner.load_experiment_config(args.experiment_config)
+    if args.judge_version is not None:
+        experiment_config["judge_version"] = args.judge_version
     # stage 由配置驱动(predict/metric/visualize/all)。
     stage = experiment_config["stage"]
     if stage not in {"predict", "metric", "visualize", "all"}:

@@ -19,7 +19,10 @@ open 题(无干扰项、唯一正确答案)有三种判分模式,按数据集在
 
 from __future__ import annotations
 
+import copy
 import json
+import logging
+import os
 import re
 import string
 from collections import Counter
@@ -34,12 +37,84 @@ from .lang import get_sample_lang
 from .prompts import extract_final_answer
 from .storage import pred_content
 
+logger = logging.getLogger(__name__)
+
 OPEN_JUDGE_MODES = ("f1", "llm_simple", "rubric")
 DEFAULT_OPEN_JUDGE = "llm_simple"
 
+# Versioned Q4 rubric judge presets:
+# - v2 (default): claude-opus-5-5 + deepseek-v4.1-flash, pass threshold = avg >= 7.5
+#   (building on story-aware rubric prompts; validated on an 8-model x 100-item
+#   stratified Q4 validation). deepseek-v4.1-flash uses ~10k-13.7k reasoning tokens
+#   and ~130-250s (p90 ~204s) per item, so max_tokens >= 20000 and timeout >= 420s
+#   are enforced by default.
+# - v1 (legacy):  gpt-6-astra + claude-opus-5-5, pass threshold = avg >= 7.0
+#   (preserved for historical reproducibility).
+RUBRIC_JUDGE_VERSIONS = ("v1", "v2")
+DEFAULT_RUBRIC_JUDGE_VERSION = "v2"
+
+_DEEPSEEK_REASONING_SAFE_FLOOR_TOKENS = 20000
+_DEEPSEEK_REASONING_MIN_MAX_TOKENS = 24576
+_DEEPSEEK_REASONING_MIN_TIMEOUT = 420.0
+
+RUBRIC_JUDGE_PRESETS: Dict[str, Dict[str, Any]] = {
+    "v1": {
+        "version": "v1",
+        "threshold": 7.0,
+        "judges": [
+            {
+                "model_name": "gpt-6-astra",
+                "temperature": 0.0,
+                "max_tokens": 4096,
+                "timeout": 420.0,
+                "top_k": None,
+                "presence_penalty": None,
+                "enable_thinking": True,
+                "max_workers": 8,
+            },
+            {
+                "model_name": "claude-opus-5-5",
+                "temperature": 0.0,
+                "max_tokens": 4096,
+                "timeout": 420.0,
+                "top_k": None,
+                "presence_penalty": None,
+                "enable_thinking": True,
+                "max_workers": 8,
+            },
+        ],
+    },
+    "v2": {
+        "version": "v2",
+        "threshold": 7.5,
+        "judges": [
+            {
+                "model_name": "claude-opus-5-5",
+                "temperature": 0.0,
+                "max_tokens": 4096,
+                "timeout": 420.0,
+                "top_k": None,
+                "presence_penalty": None,
+                "enable_thinking": True,
+                "max_workers": 8,
+            },
+            {
+                "model_name": "deepseek-v4.1-flash",
+                "temperature": 0.0,
+                "max_tokens": _DEEPSEEK_REASONING_MIN_MAX_TOKENS,
+                "timeout": _DEEPSEEK_REASONING_MIN_TIMEOUT,
+                "top_k": None,
+                "presence_penalty": None,
+                "enable_thinking": True,
+                "max_workers": 8,
+            },
+        ],
+    },
+}
+
 # 各模式的默认阈值。
 _DEFAULT_F1_THRESHOLD = 0.5
-_DEFAULT_RUBRIC_THRESHOLD = 7.0
+_DEFAULT_RUBRIC_THRESHOLD = RUBRIC_JUDGE_PRESETS[DEFAULT_RUBRIC_JUDGE_VERSION]["threshold"]
 _DEFAULT_RUBRIC_MAX_SCORE = 10
 
 # open(Q4)答案长度上限:生成 prompt 约束 ≤2000 字符,rubric 判分时同步截断到前 2000 字符。
@@ -72,6 +147,219 @@ class OpenJudgeContext:
     judge_clients: List[Any] = field(default_factory=list)
     threshold: Optional[float] = None
     rubric: Optional[Dict[str, Any]] = None  # {prompts, key_field, max_score, fallback}
+    judge_version: Optional[str] = None
+    judge_models: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.judge_models and self.judge_clients:
+            derived = [
+                str(getattr(client, "model", None) or getattr(client, "model_name", ""))
+                for client in self.judge_clients
+            ]
+            self.judge_models = [name for name in derived if name]
+
+    def metadata(self) -> Dict[str, Any]:
+        """返回可写入 metrics.json / 日志的 judge 追溯元信息（不含密钥）。"""
+        info: Dict[str, Any] = {
+            "open_judge_mode": self.mode,
+            "judge_models": list(self.judge_models),
+        }
+        if self.judge_version is not None:
+            info["judge_version"] = self.judge_version
+        if self.threshold is not None:
+            info["pass_threshold"] = float(self.threshold)
+        return info
+
+
+# --------------------------------------------------------------------------- #
+# Rubric 版本预设与凭证/覆盖解析                                                #
+# --------------------------------------------------------------------------- #
+def get_rubric_judge_preset(version: Optional[str] = None) -> Dict[str, Any]:
+    """返回指定版本（默认 v2）的 Q4 rubric 裁判预设深拷贝。"""
+    ver = DEFAULT_RUBRIC_JUDGE_VERSION if version is None else str(version).strip().lower()
+    if ver not in RUBRIC_JUDGE_PRESETS:
+        raise ValueError(
+            f"Unknown rubric judge_version: {version!r}; expected one of {RUBRIC_JUDGE_VERSIONS}"
+        )
+    return copy.deepcopy(RUBRIC_JUDGE_PRESETS[ver])
+
+
+def _expand_env_value(value: Any) -> Optional[str]:
+    """展开环境变量占位符；若配置为 ${VAR} 且未设置环境变量则返回 None 以便回退。"""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    expanded = os.path.expandvars(raw).strip()
+    if raw.startswith("${") and raw.endswith("}") and expanded == raw:
+        return None
+    return expanded or None
+
+
+def _is_deepseek_reasoning_model(model_name: str) -> bool:
+    name = (model_name or "").strip().lower()
+    if "deepseek" not in name:
+        return False
+    return any(token in name for token in ("v4.1-flash", "v4", "flash", "reasoner", "r1"))
+
+
+def _apply_model_safeguards(judge_cfg: Dict[str, Any], explicit_keys: set[str]) -> Dict[str, Any]:
+    """为长推理 judge 模型兜底 max_tokens / timeout，避免推理阶段截断或过早超时。"""
+    model_name = str(judge_cfg.get("model_name") or "")
+    if _is_deepseek_reasoning_model(model_name):
+        if "max_tokens" not in explicit_keys:
+            cur_tokens = int(judge_cfg.get("max_tokens") or 0)
+            if cur_tokens < _DEEPSEEK_REASONING_MIN_MAX_TOKENS:
+                judge_cfg["max_tokens"] = _DEEPSEEK_REASONING_MIN_MAX_TOKENS
+        elif int(judge_cfg["max_tokens"]) < _DEEPSEEK_REASONING_SAFE_FLOOR_TOKENS:
+            logger.warning(
+                "Judge model %s uses ~10k-14k reasoning tokens on Q4; explicit max_tokens=%s "
+                "may truncate outputs (recommended >= %d).",
+                model_name,
+                judge_cfg["max_tokens"],
+                _DEEPSEEK_REASONING_SAFE_FLOOR_TOKENS,
+            )
+        if "timeout" not in explicit_keys:
+            cur_timeout = float(judge_cfg.get("timeout") or 0.0)
+            if cur_timeout < _DEEPSEEK_REASONING_MIN_TIMEOUT:
+                judge_cfg["timeout"] = _DEEPSEEK_REASONING_MIN_TIMEOUT
+        if "enable_thinking" not in explicit_keys:
+            judge_cfg["enable_thinking"] = True
+    return judge_cfg
+
+
+def _resolve_judge_credentials(
+    entry_cfg: Dict[str, Any],
+    shared_cfg: Dict[str, Any],
+    slot: int,
+) -> tuple[Optional[str], Optional[str]]:
+    """按优先级解析第 slot 个 judge（1-based）的 api_key 与 api_url。
+
+    优先级：
+    1. 当前 judge 配置块自身的 api_key / api_url（兼容 base_url）
+    2. 分 judge 环境变量 SOMBENCH_JUDGE{slot}_API_KEY / SOMBENCH_JUDGE{slot}_API_URL(_BASE_URL)
+    3. 共享 judge 配置块（task_config.judge）
+    4. 统一环境变量 SOMBENCH_JUDGE_API_KEY / SOMBENCH_JUDGE_API_URL(_BASE_URL)
+    5. 标准 OpenAI 环境变量 OPENAI_API_KEY / OPENAI_BASE_URL
+    """
+    api_key = (
+        _expand_env_value(entry_cfg.get("api_key"))
+        or _expand_env_value(os.environ.get(f"SOMBENCH_JUDGE{slot}_API_KEY"))
+        or _expand_env_value(shared_cfg.get("api_key"))
+        or _expand_env_value(os.environ.get("SOMBENCH_JUDGE_API_KEY"))
+        or _expand_env_value(os.environ.get("OPENAI_API_KEY"))
+    )
+    api_url = (
+        _expand_env_value(entry_cfg.get("api_url"))
+        or _expand_env_value(entry_cfg.get("base_url"))
+        or _expand_env_value(os.environ.get(f"SOMBENCH_JUDGE{slot}_API_URL"))
+        or _expand_env_value(os.environ.get(f"SOMBENCH_JUDGE{slot}_BASE_URL"))
+        or _expand_env_value(shared_cfg.get("api_url"))
+        or _expand_env_value(shared_cfg.get("base_url"))
+        or _expand_env_value(os.environ.get("SOMBENCH_JUDGE_API_URL"))
+        or _expand_env_value(os.environ.get("SOMBENCH_JUDGE_BASE_URL"))
+        or _expand_env_value(os.environ.get("OPENAI_BASE_URL"))
+    )
+    return api_key, api_url
+
+
+def resolve_rubric_judge_config(
+    task_config: Dict[str, Any],
+    judge_version: Optional[str] = None,
+) -> Dict[str, Any]:
+    """解析 rubric 模式的完整裁判配置（版本预设 + 显式手动覆盖 + 凭证/安全参数）。
+
+    - 未指定 judge_version 时默认采用 v2（claude-opus-5-5 + deepseek-v4.1-flash, >= 7.5）。
+    - 指定 v1 时采用历史预设（gpt-6-astra + claude-opus-5-5, >= 7.0）。
+    - 显式配置 open_threshold / pass_threshold 或 judge1 / judge2 / judges / judge_models
+      时保留手动覆盖，确保向后兼容与自定义扩展。
+    """
+    raw_version = judge_version if judge_version is not None else task_config.get("judge_version")
+    preset = get_rubric_judge_preset(raw_version)
+    version = preset["version"]
+
+    if task_config.get("open_threshold") is not None:
+        threshold = float(task_config["open_threshold"])
+    elif task_config.get("pass_threshold") is not None:
+        threshold = float(task_config["pass_threshold"])
+    else:
+        threshold = float(preset["threshold"])
+
+    shared_cfg = dict(task_config.get("judge") or {})
+    preset_judges: List[Dict[str, Any]] = preset["judges"]
+
+    # 判断是否存在显式手动 judge 列表覆盖：
+    # - judges / judge_models 列表
+    # - judge1 / judge2 中任一显式指定了 model_name（单 judge 配置不偷偷追加 preset 的第二 judge）
+    # 若 judge1 / judge2 仅提供凭证或并发参数（不含 model_name），则按槽位叠加到当前预设上。
+    raw_judges = task_config.get("judges")
+    raw_judge_models = task_config.get("judge_models")
+    judge1_cfg = task_config.get("judge1")
+    judge2_cfg = task_config.get("judge2")
+
+    entries: List[tuple[Optional[Dict[str, Any]], Dict[str, Any]]] = []
+    if isinstance(raw_judges, list) and raw_judges:
+        for item in raw_judges:
+            override = {"model_name": item} if isinstance(item, str) else dict(item)
+            entries.append((None, override))
+    elif isinstance(raw_judge_models, list) and raw_judge_models:
+        for model_name in raw_judge_models:
+            entries.append((None, {"model_name": str(model_name)}))
+    elif (isinstance(judge1_cfg, dict) and judge1_cfg.get("model_name")) or (
+        isinstance(judge2_cfg, dict) and judge2_cfg.get("model_name")
+    ):
+        for slot_idx, raw_entry in enumerate((judge1_cfg, judge2_cfg)):
+            if not isinstance(raw_entry, dict) or not raw_entry:
+                continue
+            override = dict(raw_entry)
+            base_preset = preset_judges[slot_idx] if not override.get("model_name") and slot_idx < len(preset_judges) else None
+            entries.append((base_preset, override))
+    else:
+        slot_overrides = [
+            dict(judge1_cfg) if isinstance(judge1_cfg, dict) else {},
+            dict(judge2_cfg) if isinstance(judge2_cfg, dict) else {},
+        ]
+        for slot_idx, preset_entry in enumerate(preset_judges):
+            override = slot_overrides[slot_idx] if slot_idx < len(slot_overrides) else {}
+            entries.append((preset_entry, override))
+
+    resolved_judges: List[Dict[str, Any]] = []
+    for idx, (preset_entry, override_cfg) in enumerate(entries):
+        slot = idx + 1
+        merged: Dict[str, Any] = {}
+        # 1. 共享非凭证配置打底（如 max_workers 等）
+        for key, value in shared_cfg.items():
+            if key not in ("api_key", "api_url", "base_url"):
+                merged[key] = value
+        # 2. 预设模型参数覆盖共享默认值（但保留共享 max_workers，方便全局调并发）
+        if preset_entry is not None:
+            for key, value in preset_entry.items():
+                if key == "max_workers" and "max_workers" in shared_cfg:
+                    continue
+                merged[key] = value
+        # 3. 显式 per-judge 字段优先级最高
+        for key, value in override_cfg.items():
+            if key not in ("api_key", "api_url", "base_url"):
+                merged[key] = value
+
+        explicit_keys = set(override_cfg.keys())
+        _apply_model_safeguards(merged, explicit_keys)
+
+        api_key, api_url = _resolve_judge_credentials(override_cfg, shared_cfg, slot)
+        if api_key is not None:
+            merged["api_key"] = api_key
+        if api_url is not None:
+            merged["api_url"] = api_url
+
+        resolved_judges.append(merged)
+
+    return {
+        "judge_version": version,
+        "pass_threshold": threshold,
+        "judges": resolved_judges,
+        "judge_models": [str(cfg.get("model_name") or "") for cfg in resolved_judges],
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -81,10 +369,12 @@ def build_open_ctx(
     task_config: Dict[str, Any],
     mode: str,
     task_dir: Optional[Path] = None,
+    judge_version: Optional[str] = None,
 ) -> OpenJudgeContext:
     """按数据集 config 构建 open 判分上下文,并集中做配置校验。
 
     task_dir:数据集任务目录(tasks/<DS>),用于解析 rubric.prompts_file 相对路径。
+    judge_version:可选覆盖 rubric 模式的裁判预设版本（"v1" 或 "v2"，缺省按配置/默认 v2）。
     """
     _check_mode(mode)
     dataset = task_config.get("dataset", "?")
@@ -93,24 +383,45 @@ def build_open_ctx(
         threshold = float(task_config.get("f1_threshold", _DEFAULT_F1_THRESHOLD))
         return OpenJudgeContext(mode=mode, judge_clients=[], threshold=threshold)
 
-    # llm_simple / rubric 都需要 judge1。
     from src import runner
 
-    judge1_cfg = task_config.get("judge1")
-    if not judge1_cfg:
-        raise ValueError(
-            f"数据集 {dataset} 的 open_judge={mode} 需在 tasks/{dataset}/config.yaml 配置 judge1"
-            f"(至少 model_name/api_key/api_url)。"
-        )
-    clients = [runner.create_llm_client(dict(judge1_cfg))]
-    judge2_cfg = task_config.get("judge2")
-    if judge2_cfg:
-        clients.append(runner.create_llm_client(dict(judge2_cfg)))
-
     if mode == "llm_simple":
-        return OpenJudgeContext(mode=mode, judge_clients=clients, threshold=None)
+        judge1_cfg = task_config.get("judge1")
+        if not judge1_cfg:
+            raise ValueError(
+                f"数据集 {dataset} 的 open_judge={mode} 需在 tasks/{dataset}/config.yaml 配置 judge1"
+                f"(至少 model_name/api_key/api_url)。"
+            )
+        judge_cfgs = [dict(judge1_cfg)]
+        judge2_cfg = task_config.get("judge2")
+        if judge2_cfg:
+            judge_cfgs.append(dict(judge2_cfg))
+        clients = [runner.create_llm_client(cfg) for cfg in judge_cfgs]
+        return OpenJudgeContext(
+            mode=mode,
+            judge_clients=clients,
+            threshold=None,
+            judge_models=[str(cfg.get("model_name") or "") for cfg in judge_cfgs],
+        )
 
-    # rubric:需要 rubric 块 + 加载 prompts_file。
+    # rubric: 解析版本预设 + 手动覆盖，并加载 rubric prompts_file。
+    spec = resolve_rubric_judge_config(task_config, judge_version=judge_version)
+    judge_cfgs = spec["judges"]
+    if not judge_cfgs:
+        raise ValueError(
+            f"数据集 {dataset} 的 open_judge=rubric 未解析出可用的 judge 模型配置。"
+        )
+    for idx, cfg in enumerate(judge_cfgs, start=1):
+        if not cfg.get("model_name"):
+            raise ValueError(f"数据集 {dataset} 的第 {idx} 个 judge 缺少 model_name。")
+        if not cfg.get("api_key") or not cfg.get("api_url"):
+            raise ValueError(
+                f"数据集 {dataset} 的 judge{idx} ({cfg['model_name']}) 缺少 api_key 或 api_url；"
+                f"请设置 SOMBENCH_JUDGE_API_KEY/SOMBENCH_JUDGE_API_URL（或分模型 SOMBENCH_JUDGE{idx}_*、"
+                f"OPENAI_API_KEY/OPENAI_BASE_URL），或在 tasks/{dataset}/config.yaml 中显式配置。"
+            )
+    clients = [runner.create_llm_client(dict(cfg)) for cfg in judge_cfgs]
+
     rubric_cfg = task_config.get("rubric")
     if not isinstance(rubric_cfg, dict):
         raise ValueError(
@@ -132,8 +443,14 @@ def build_open_ctx(
         "max_score": int(rubric_cfg.get("max_score", _DEFAULT_RUBRIC_MAX_SCORE)),
         "fallback": rubric_cfg.get("fallback_prompt", ""),
     }
-    threshold = float(task_config.get("open_threshold", _DEFAULT_RUBRIC_THRESHOLD))
-    return OpenJudgeContext(mode=mode, judge_clients=clients, threshold=threshold, rubric=rubric)
+    return OpenJudgeContext(
+        mode=mode,
+        judge_clients=clients,
+        threshold=spec["pass_threshold"],
+        rubric=rubric,
+        judge_version=spec["judge_version"],
+        judge_models=spec["judge_models"],
+    )
 
 
 def ctx_from_judge_client(judge_client: Any) -> OpenJudgeContext:
@@ -314,14 +631,19 @@ def _judge_rubric(records: List[Dict[str, Any]], ctx: OpenJudgeContext) -> List[
     judges = ctx.judge_clients
     if not judges:
         raise ValueError("open_judge=rubric 但没有可用的 judge client。")
+    judge_models = list(ctx.judge_models) or [
+        str(getattr(client, "model", None) or getattr(client, "model_name", ""))
+        for client in judges
+    ]
 
     prompts = [_build_rubric_prompt(record, rubric) for record in records]
 
     # 每个 judge 跑全量,逐样本取平均。
     per_judge: List[List[Optional[RubricResult]]] = []
-    for judge_client in judges:
+    for judge_idx, judge_client in enumerate(judges):
+        model_label = judge_models[judge_idx] if judge_idx < len(judge_models) else f"judge{judge_idx + 1}"
         responses = judge_client.batch_generate_structure(
-            prompts, RubricResult, mode="create", desc="Judging (rubric)"
+            prompts, RubricResult, mode="create", desc=f"Judging (rubric: {model_label})"
         )
         per_judge.append([r.content for r in responses])
 
@@ -330,7 +652,13 @@ def _judge_rubric(records: List[Dict[str, Any]], ctx: OpenJudgeContext) -> List[
         objs = [per_judge[j][index] for j in range(len(judges))]
         vals = [float(o.score) for o in objs if o is not None]
         avg = (sum(vals) / len(vals)) if vals else None
-        result: Dict[str, Any] = {"judge_score": avg}
+        result: Dict[str, Any] = {
+            "judge_score": avg,
+            "judge_models": list(judge_models),
+            "pass_threshold": threshold,
+        }
+        if ctx.judge_version is not None:
+            result["judge_version"] = ctx.judge_version
         for j, obj in enumerate(objs):
             result[f"judge{j + 1}_score"] = (float(obj.score) if obj is not None else None)
         first = next((o for o in objs if o is not None), None)
@@ -349,6 +677,11 @@ def _judge_rubric(records: List[Dict[str, Any]], ctx: OpenJudgeContext) -> List[
 __all__ = [
     "OPEN_JUDGE_MODES",
     "DEFAULT_OPEN_JUDGE",
+    "RUBRIC_JUDGE_VERSIONS",
+    "DEFAULT_RUBRIC_JUDGE_VERSION",
+    "RUBRIC_JUDGE_PRESETS",
+    "get_rubric_judge_preset",
+    "resolve_rubric_judge_config",
     "OpenJudgeContext",
     "RubricResult",
     "needs_judge_model",

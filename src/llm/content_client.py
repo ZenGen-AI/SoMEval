@@ -46,20 +46,25 @@ class ContentClient(LLMClient):
         # 构建消息列表，如果配置了 system_prompt 则添加到开头
         messages = self._build_messages(prompt, system_prompt)
 
+        request_kwargs = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "top_p": self.top_p,
+            "messages": messages,
+            "timeout": self.timeout,
+        }
+        if self.temperature is not None:
+            request_kwargs["temperature"] = self.temperature
+        if self.presence_penalty is not None:
+            request_kwargs["presence_penalty"] = self.presence_penalty
+        if extra_body:
+            request_kwargs["extra_body"] = extra_body
+
         for attempt in range(max_retry):
             try:
                 start = time.time()
 
-                response = self.client.chat.completions.create(
-                    model=self.model,
-                    temperature=self.temperature,
-                    max_tokens=self.max_tokens,
-                    top_p=self.top_p,
-                    presence_penalty=self.presence_penalty,
-                    messages=messages,
-                    extra_body=extra_body,
-                    timeout=1200,
-                )
+                response = self.client.chat.completions.create(**request_kwargs)
 
                 latency = time.time() - start
                 message = response.choices[0].message
