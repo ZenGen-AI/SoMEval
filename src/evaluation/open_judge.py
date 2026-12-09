@@ -294,9 +294,12 @@ def _build_rubric_prompt(record: Dict[str, Any], rubric: Dict[str, Any]) -> str:
     # 生成 prompt 已约束答案 ≤2000 字符；判分侧同样把被测答案截断到前 2000 字符，
     # 既与生成约束对齐，也避免个别超长输出撑爆 judge 上下文。
     model_output = (pred_content(record) or "")[:_OPEN_ANSWER_MAX_CHARS]
+    story = (record.get("story") or "").strip()
+    story_block = f"【故事背景】\n{story}\n\n" if story else ""
     return (
         f"{head}\n\n"
         f"{_RUBRIC_EXTRA_CALIBRATION}\n\n"
+        f"{story_block}"
         f"【问题】{record.get('question', '')}\n\n"
         f"【参考答案要点】\n{reference}\n\n"
         f"【被测答案】\n{model_output}\n\n"
