@@ -5,8 +5,16 @@ path: SoMBench/test
 # 可选 f1 | llm_simple | rubric，详见 src/evaluation/open_judge.py。
 open_judge: rubric
 
-# Q4 开放分析题的通过阈值：judge 总分(0-max_score)平均 >= 该值 记为正确。
-open_threshold: 7.0
+# Q4 开放分析题裁判预设版本（默认 v2）：
+# - v2 (default): claude-opus-5-5 + deepseek-v4.1-flash，通过阈值 avg >= 7.5
+#   （deepseek-v4.1-flash 预设 max_tokens=24576、timeout=420s 以适配长推理）
+# - v1 (legacy):  gpt-6-astra + claude-opus-5-5，通过阈值 avg >= 7.0（保留用于历史复现）
+# 可在 experiment_config.yaml 中设 judge_version，或通过 CLI --judge-version v1|v2 切换。
+judge_version: v2
+
+# Q4 通过阈值默认随 judge_version 预设自动设定（v2=7.5，v1=7.0）；
+# 如需手动覆盖，取消下方注释：
+# open_threshold: 7.5
 
 # rubric 模式参数：每道 Q4 按其三级维度(meta.dim)取专属评分 prompt。
 rubric:
@@ -15,27 +23,30 @@ rubric:
   max_score: 10                          # 总分量程(D1-D5 各 0-2)
 
 # ============================================================
-# LLM judge 配置（SoMBench 是目前唯一需要 LLM judge 的数据集）。
-# judge 参数全部在此声明，experiment_config.yaml 不再管理 judge model。
-# 采样参数(temperature/top_p/max_tokens 等)留空则用客户端默认值。
+# LLM judge 连接凭证（SoMBench 是目前唯一需要 LLM judge 的数据集）。
+# 预设版本的 judge 模型与采样参数在 src/evaluation/open_judge.py 定义。
+# 凭证解析优先级：
+#   1. judge1 / judge2 内显式 api_key / api_url（支持 base_url）
+#   2. 分 judge 环境变量 SOMBENCH_JUDGE1_API_{KEY,URL} / SOMBENCH_JUDGE2_API_{KEY,URL}
+#   3. 下方共享 judge 块或 SOMBENCH_JUDGE_API_{KEY,URL}
+#   4. 标准 OpenAI 环境变量 OPENAI_API_KEY / OPENAI_BASE_URL
 # ============================================================
-
-# judge1：主 judge（必填）。
-judge1:
-  model_name: qwen3.7-max
+judge:
   api_key: ${SOMBENCH_JUDGE_API_KEY}
   api_url: ${SOMBENCH_JUDGE_API_URL}
   max_workers: 8
-  # 该 API 端点的非流式调用强制要求 enable_thinking=false（否则 400）；
-  # 不写则 from_config 默认 True，build_extra_body 不会下发该参数，导致 judge 全部 BadRequest。
-  enable_thinking: false
-  # 该端点 max_tokens 上限为 8192，from_config 默认 32768 会被拒（400）；rubric 只输出短 JSON，2048 足够。
-  max_tokens: 2048
 
-# judge2：可选第二 judge。填写后 Q4 由两个 judge 分别打分取平均
-# （忠实 socmind-bench 的双 judge 协议）；缺省则只用 judge1。
+# 如需为两个 judge 分别指定独立端点（保留预设模型），只需填 api_key/api_url；
+# 如需彻底自定义 judge 模型，取消注释并填写 model_name 即可覆盖预设：
+# judge1:
+#   model_name: claude-opus-5-5
+#   api_key: ${SOMBENCH_JUDGE1_API_KEY}
+#   api_url: ${SOMBENCH_JUDGE1_API_URL}
+#   max_workers: 8
 # judge2:
-#   model_name: qwen3.5-flash
-#   api_key: <API_KEY>
-#   api_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-#   max_workers: 16
+#   model_name: deepseek-v4.1-flash
+#   api_key: ${SOMBENCH_JUDGE2_API_KEY}
+#   api_url: ${SOMBENCH_JUDGE2_API_URL}
+#   max_tokens: 24576
+#   timeout: 420
+#   max_workers: 8

@@ -17,7 +17,12 @@ from pathlib import Path
 from typing import Optional
 
 
-def run_dataset(dataset: str, experiment_config_path: str, exp_dir: Optional[str]) -> bool:
+def run_dataset(
+    dataset: str,
+    experiment_config_path: str,
+    exp_dir: Optional[str],
+    judge_version: Optional[str] = None,
+) -> bool:
     run_script = Path(f"tasks/{dataset}/run.py")
     if not run_script.exists():
         print(f"[{dataset}] run.py not found, skipping.")
@@ -36,6 +41,8 @@ def run_dataset(dataset: str, experiment_config_path: str, exp_dir: Optional[str
     ]
     if exp_dir:
         command.extend(["--exp-dir", exp_dir])
+    if judge_version:
+        command.extend(["--judge-version", judge_version])
 
     try:
         subprocess.run(
@@ -66,6 +73,12 @@ def main() -> None:
         default=None,
         help="Existing experiment directory suffix for metric-only reruns.",
     )
+    parser.add_argument(
+        "--judge-version",
+        choices=("v1", "v2"),
+        default=None,
+        help="Override rubric open-judge preset version (v2 default, v1 legacy).",
+    )
     args = parser.parse_args()
 
     # stage / datasets 统一从 experiment_config 读取。
@@ -75,6 +88,7 @@ def main() -> None:
     experiment_config = runner.load_experiment_config(args.experiment_config)
     stage = experiment_config["stage"]
     datasets = experiment_config["datasets"]
+    effective_judge_version = args.judge_version or experiment_config.get("judge_version")
 
     if not datasets:
         print("experiment_config 里的 datasets 为空，没有可评测的数据集。请在配置里填写 datasets 列表。")
@@ -85,12 +99,14 @@ def main() -> None:
     print(f"Run timestamp: {timestamp}")
     print(f"Experiment config: {args.experiment_config}")
     print(f"Stage: {stage}")
+    if effective_judge_version:
+        print(f"Judge version override: {effective_judge_version}")
     print(f"Datasets: {', '.join(datasets)}")
 
     failed = [
         dataset
         for dataset in datasets
-        if not run_dataset(dataset, args.experiment_config, args.exp_dir)
+        if not run_dataset(dataset, args.experiment_config, args.exp_dir, args.judge_version)
     ]
 
     if failed:

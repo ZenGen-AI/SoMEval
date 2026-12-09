@@ -9,6 +9,9 @@ llm:
 # 可选值:direct | direct_think | cot | del_tom
 protocol: cot
 
+# 可选：覆盖 SoMBench Q4 rubric 裁判预设版本（v2 默认 | v1 历史兼容）
+# judge_version: v2
+
 # 评测阶段:
 #   predict   只生成预测
 #   metric    只判分聚合(复用最新 exp 目录)

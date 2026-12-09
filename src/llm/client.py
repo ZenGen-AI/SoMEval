@@ -10,7 +10,7 @@ import logging
 import re
 import threading
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import openai
 
@@ -81,14 +81,15 @@ class LLMClient:
         model_name: str,
         api_key: str,
         api_url: str,
-        temperature: float = 0.6,
+        temperature: Optional[float] = 0.6,
         max_tokens: int = 32768,
         top_p: float = 0.95,
-        top_k: int = 20,
-        presence_penalty: float = 2,
-        enable_thinking: bool = False,
+        top_k: Optional[int] = 20,
+        presence_penalty: Optional[float] = 2,
+        enable_thinking: Optional[bool] = False,
         max_workers: int = 32,
         system_prompt: str = "",
+        timeout: float = 1200.0,
     ):
         """Initialize LLM client.
 
@@ -127,6 +128,7 @@ class LLMClient:
         self.presence_penalty = presence_penalty
         self.enable_thinking = enable_thinking
         self.system_prompt = system_prompt
+        self.timeout = float(timeout)
 
         # Batch processing
         self.max_workers = max_workers
@@ -142,17 +144,18 @@ class LLMClient:
             self._client = openai.OpenAI(
                 api_key=self.api_key,
                 base_url=self.api_url,
-                timeout=1200.0,  # 设置超时时间
+                timeout=self.timeout,  # 设置超时时间
             )
         return self._client
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "LLMClient":
         """从配置字典创建客户端实例"""
+        api_url = config.get("api_url") or config["base_url"]
         return cls(
             model_name=config["model_name"],
             api_key=config["api_key"],
-            api_url=config["api_url"],
+            api_url=api_url,
             temperature=config.get("temperature", 0.6),
             max_tokens=config.get("max_tokens", 32768),
             top_p=config.get("top_p", 0.95),
@@ -161,6 +164,7 @@ class LLMClient:
             enable_thinking=config.get("enable_thinking", True),
             max_workers=config.get("max_workers", 32),
             system_prompt=config.get("system_prompt", ""),
+            timeout=float(config.get("timeout", 1200.0)),
         )
 
     # -----------------------------------------------------------------------

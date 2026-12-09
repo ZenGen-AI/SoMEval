@@ -5,7 +5,7 @@ Structure Client - 负责结构化对象生成
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, List, Type
+from typing import Any, Dict, List, Optional, Type
 
 from pydantic import BaseModel
 from tqdm import tqdm
@@ -38,14 +38,15 @@ class StructureClient(LLMClient):
         model_name: str,
         api_key: str,
         api_url: str,
-        temperature: float = 0.6,
+        temperature: Optional[float] = 0.6,
         max_tokens: int = 32768,
         top_p: float = 0.95,
-        top_k: int = 20,
-        presence_penalty: float = 2,
-        enable_thinking: bool = True,
+        top_k: Optional[int] = 20,
+        presence_penalty: Optional[float] = 2,
+        enable_thinking: Optional[bool] = True,
         max_workers: int = 32,
         system_prompt: str = "",
+        timeout: float = 1200.0,
     ):
         super().__init__(
             model_name=model_name,
@@ -59,34 +60,50 @@ class StructureClient(LLMClient):
             enable_thinking=enable_thinking,
             max_workers=max_workers,
             system_prompt=system_prompt,
+            timeout=timeout,
         )
         self._use_parse_mode: bool = None  # None: 未检测, True: 用 parse, False: 用 create
+
+    def _build_request_kwargs(
+        self,
+        messages: list,
+        extra_body: Dict[str, Any],
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": self.max_tokens,
+            "timeout": self.timeout if timeout is None else timeout,
+        }
+        if self.temperature is not None:
+            kwargs["temperature"] = self.temperature
+        if self.presence_penalty is not None:
+            kwargs["presence_penalty"] = self.presence_penalty
+        if extra_body:
+            kwargs["extra_body"] = extra_body
+        return kwargs
 
     def _generate_with_parse(
         self,
         prompt: str,
         response_object: Type[BaseModel],
         max_retry: int = 5,
-        timeout: int = 1200,
+        timeout: Optional[float] = None,
     ) -> LLMResponse:
         """使用 parse API 的原生结构化输出。"""
         extra_body = build_extra_body(self.top_k, self.enable_thinking)
 
         # 构建消息列表，如果配置了 system_prompt 则添加到开头
         messages = self._build_messages(prompt)
+        request_kwargs = self._build_request_kwargs(messages, extra_body, timeout=timeout)
 
         for attempt in range(max_retry):
             try:
                 start = time.time()
                 response = self.client.chat.completions.parse(
-                    model=self.model,
-                    messages=messages,
-                    temperature=self.temperature,
-                    max_tokens=self.max_tokens,
-                    presence_penalty=self.presence_penalty,
                     response_format=response_object,
-                    extra_body=extra_body,
-                    timeout=timeout,
+                    **request_kwargs,
                 )
                 latency = time.time() - start
                 message = response.choices[0].message
@@ -107,6 +124,7 @@ class StructureClient(LLMClient):
         prompt: str,
         response_object: Type[BaseModel],
         max_retry: int = 5,
+        timeout: Optional[float] = None,
     ) -> LLMResponse:
         """降级模式：使用 json_object response_format + prompt 引导 + 解析验证。"""
         import json
@@ -127,19 +145,12 @@ Output ONLY the JSON object, no additional text or markdown formatting."""
 
         # 构建消息列表，如果配置了 system_prompt 则添加到开头
         messages = self._build_messages(enhanced_prompt)
+        request_kwargs = self._build_request_kwargs(messages, extra_body, timeout=timeout)
 
         for attempt in range(max_retry):
             try:
                 start = time.time()
-                response = self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    temperature=self.temperature,
-                    max_tokens=self.max_tokens,
-                    presence_penalty=self.presence_penalty,
-                    extra_body=extra_body,
-                    timeout=1200,
-                )
+                response = self.client.chat.completions.create(**request_kwargs)
 
                 latency = time.time() - start
                 message = response.choices[0].message
@@ -147,7 +158,7 @@ Output ONLY the JSON object, no additional text or markdown formatting."""
                 reasoning = self._extract_reasoning(message)
                 # thinking 模式下，先把内联 <think> 思考剥离为 reasoning，
                 # 同时避免思考文本里的花括号污染后续 JSON 提取
-                if self.enable_thinking:
+                if self.enable_thinking is not False:
                     content, reasoning = self._split_think_content(content, reasoning)
                 # 提取 JSON
                 json_data = extract_json(content)
@@ -160,7 +171,7 @@ Output ONLY the JSON object, no additional text or markdown formatting."""
                 return LLMResponse(content=result, reasoning=reasoning)
 
             except Exception as e:
-                logging.warning(f"[StructureClient] create mode attempt {attempt + 1}/{max_retry} failed: {type(e).__name__}")
+                logging.warning(f"[StructureClient] create mode attempt {attempt + 1}/{max_retry} failed: {type(e).__name__}: {e}")
 
         logging.error(f"[StructureClient] create mode all {max_retry} attempts exhausted")
         self._track_usage(success=False)
@@ -224,7 +235,7 @@ Output ONLY the JSON object, no additional text or markdown formatting."""
         if mode == "auto" and self._use_parse_mode is None:
             logging.info("[StructureClient] Testing parse mode with first prompt...")
             probe_prompt = 'Reply with {"ok": true}.'
-            probe_result = self._generate_with_parse(probe_prompt, _ProbeSchema, max_retry=1, timeout=1200)
+            probe_result = self._generate_with_parse(probe_prompt, _ProbeSchema, max_retry=1, timeout=self.timeout)
             if probe_result.content is None:
                 self._use_parse_mode = False
                 logging.warning("[StructureClient] Parse mode failed, switching to create mode for all requests")

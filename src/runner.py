@@ -68,6 +68,12 @@ def load_experiment_config(config_path: str) -> Dict[str, Any]:
             raise ValueError(f"dataset_variants.{dataset_name} must be a non-empty string list")
         normalized_variants[str(dataset_name)] = list(dict.fromkeys(variants))
 
+    judge_version = config.get("judge_version")
+    if judge_version is not None:
+        from src.evaluation.open_judge import get_rubric_judge_preset
+
+        judge_version = get_rubric_judge_preset(judge_version)["version"]
+
     return {
         "llm_config": llm_config,
         "repeats": repeats,
@@ -75,7 +81,8 @@ def load_experiment_config(config_path: str) -> Dict[str, Any]:
         "normalized_datasets_path": config.get("normalized_datasets_path", "datasets_normalized"),
         "results_path": config.get("results_path", "results"),
         "figures_path": config.get("figures_path", "figures"),
-        # judge 参数不再由 experiment_config 管理，移到各数据集 tasks/<DS>/config.yaml 的 judge1/judge2 段。
+        # judge 参数默认由各数据集 tasks/<DS>/config.yaml 管理；此处仅支持可选预设版本覆盖(v1/v2)。
+        "judge_version": judge_version,
         "protocol": protocol,
         # stage 与 datasets 由配置驱动:stage 控制 predict/metric/all,datasets 供 run_eval 批量评测。
         "stage": config.get("stage", "all"),
