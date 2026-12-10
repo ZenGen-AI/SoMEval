@@ -45,17 +45,20 @@ DEFAULT_OPEN_JUDGE = "llm_simple"
 # Versioned Q4 rubric judge presets:
 # - v2 (default): claude-opus-5-5 + deepseek-v4.1-flash, pass threshold = avg >= 7.5
 #   (building on story-aware rubric prompts; validated on an 8-model x 100-item
-#   stratified Q4 validation). deepseek-v4.1-flash uses ~10k-13.7k reasoning tokens
-#   and ~130-250s (p90 ~204s) per item, so max_tokens >= 20000 and timeout >= 420s
-#   are enforced by default.
+#   stratified Q4 validation). Both judges default to max_tokens=32768 and
+#   timeout=420s to avoid reasoning-token truncation (deepseek-v4.1-flash uses
+#   ~10k-14k reasoning tokens; claude-opus-5-5 can exceed 4k-8k on hard items).
 # - v1 (legacy):  gpt-6-astra + claude-opus-5-5, pass threshold = avg >= 7.0
-#   (preserved for historical reproducibility).
+#   (preserved for historical reproducibility; max_tokens raised to 32768 to
+#   prevent reasoning truncation while keeping models and threshold unchanged).
 RUBRIC_JUDGE_VERSIONS = ("v1", "v2")
 DEFAULT_RUBRIC_JUDGE_VERSION = "v2"
 
+_DEFAULT_RUBRIC_JUDGE_MAX_TOKENS = 32768
+_DEFAULT_RUBRIC_JUDGE_TIMEOUT = 420.0
 _DEEPSEEK_REASONING_SAFE_FLOOR_TOKENS = 20000
-_DEEPSEEK_REASONING_MIN_MAX_TOKENS = 24576
-_DEEPSEEK_REASONING_MIN_TIMEOUT = 420.0
+_DEEPSEEK_REASONING_MIN_MAX_TOKENS = _DEFAULT_RUBRIC_JUDGE_MAX_TOKENS
+_DEEPSEEK_REASONING_MIN_TIMEOUT = _DEFAULT_RUBRIC_JUDGE_TIMEOUT
 
 RUBRIC_JUDGE_PRESETS: Dict[str, Dict[str, Any]] = {
     "v1": {
@@ -65,8 +68,8 @@ RUBRIC_JUDGE_PRESETS: Dict[str, Dict[str, Any]] = {
             {
                 "model_name": "gpt-6-astra",
                 "temperature": 0.0,
-                "max_tokens": 4096,
-                "timeout": 420.0,
+                "max_tokens": _DEFAULT_RUBRIC_JUDGE_MAX_TOKENS,
+                "timeout": _DEFAULT_RUBRIC_JUDGE_TIMEOUT,
                 "top_k": None,
                 "presence_penalty": None,
                 "enable_thinking": True,
@@ -75,8 +78,8 @@ RUBRIC_JUDGE_PRESETS: Dict[str, Dict[str, Any]] = {
             {
                 "model_name": "claude-opus-5-5",
                 "temperature": 0.0,
-                "max_tokens": 4096,
-                "timeout": 420.0,
+                "max_tokens": _DEFAULT_RUBRIC_JUDGE_MAX_TOKENS,
+                "timeout": _DEFAULT_RUBRIC_JUDGE_TIMEOUT,
                 "top_k": None,
                 "presence_penalty": None,
                 "enable_thinking": True,
@@ -91,8 +94,8 @@ RUBRIC_JUDGE_PRESETS: Dict[str, Dict[str, Any]] = {
             {
                 "model_name": "claude-opus-5-5",
                 "temperature": 0.0,
-                "max_tokens": 4096,
-                "timeout": 420.0,
+                "max_tokens": _DEFAULT_RUBRIC_JUDGE_MAX_TOKENS,
+                "timeout": _DEFAULT_RUBRIC_JUDGE_TIMEOUT,
                 "top_k": None,
                 "presence_penalty": None,
                 "enable_thinking": True,
@@ -195,6 +198,24 @@ def _expand_env_value(value: Any) -> Optional[str]:
     if raw.startswith("${") and raw.endswith("}") and expanded == raw:
         return None
     return expanded or None
+
+
+def _find_preset_judge_defaults(
+    model_name: str,
+    preset_judges: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """按 model_name 查找对应预设裁判的默认参数（优先当前版本预设，再查其余预设）。"""
+    target = (model_name or "").strip().lower()
+    if not target:
+        return None
+    for entry in preset_judges:
+        if str(entry.get("model_name") or "").strip().lower() == target:
+            return copy.deepcopy(entry)
+    for preset_cfg in RUBRIC_JUDGE_PRESETS.values():
+        for entry in preset_cfg.get("judges", []):
+            if str(entry.get("model_name") or "").strip().lower() == target:
+                return copy.deepcopy(entry)
+    return None
 
 
 def _is_deepseek_reasoning_model(model_name: str) -> bool:
@@ -302,10 +323,16 @@ def resolve_rubric_judge_config(
     if isinstance(raw_judges, list) and raw_judges:
         for item in raw_judges:
             override = {"model_name": item} if isinstance(item, str) else dict(item)
-            entries.append((None, override))
+            base_preset = (
+                _find_preset_judge_defaults(str(override["model_name"]), preset_judges)
+                if override.get("model_name")
+                else None
+            )
+            entries.append((base_preset, override))
     elif isinstance(raw_judge_models, list) and raw_judge_models:
         for model_name in raw_judge_models:
-            entries.append((None, {"model_name": str(model_name)}))
+            name = str(model_name)
+            entries.append((_find_preset_judge_defaults(name, preset_judges), {"model_name": name}))
     elif (isinstance(judge1_cfg, dict) and judge1_cfg.get("model_name")) or (
         isinstance(judge2_cfg, dict) and judge2_cfg.get("model_name")
     ):
@@ -313,7 +340,12 @@ def resolve_rubric_judge_config(
             if not isinstance(raw_entry, dict) or not raw_entry:
                 continue
             override = dict(raw_entry)
-            base_preset = preset_judges[slot_idx] if not override.get("model_name") and slot_idx < len(preset_judges) else None
+            if override.get("model_name"):
+                base_preset = _find_preset_judge_defaults(str(override["model_name"]), preset_judges)
+            elif slot_idx < len(preset_judges):
+                base_preset = preset_judges[slot_idx]
+            else:
+                base_preset = None
             entries.append((base_preset, override))
     else:
         slot_overrides = [

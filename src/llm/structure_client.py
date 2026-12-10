@@ -98,7 +98,8 @@ class StructureClient(LLMClient):
         messages = self._build_messages(prompt)
         request_kwargs = self._build_request_kwargs(messages, extra_body, timeout=timeout)
 
-        for attempt in range(max_retry):
+        attempt = 0
+        while attempt < max_retry:
             try:
                 start = time.time()
                 response = self.client.chat.completions.parse(
@@ -113,7 +114,17 @@ class StructureClient(LLMClient):
                 return LLMResponse(content=result, reasoning=reasoning)
 
             except Exception as e:
-                logging.warning(f"[StructureClient] parse mode attempt {attempt + 1}/{max_retry} failed: {type(e).__name__}: {e}")
+                if self._is_http_400_max_tokens_error(e):
+                    next_tokens = self._next_fallback_max_tokens(request_kwargs.get("max_tokens"))
+                    if next_tokens is not None:
+                        logging.warning(
+                            f"[StructureClient] parse mode HTTP 400 max_tokens error; "
+                            f"stepping down max_tokens {request_kwargs.get('max_tokens')} -> {next_tokens}: {e}"
+                        )
+                        request_kwargs["max_tokens"] = next_tokens
+                        continue
+                attempt += 1
+                logging.warning(f"[StructureClient] parse mode attempt {attempt}/{max_retry} failed: {type(e).__name__}: {e}")
 
         logging.error(f"[StructureClient] parse mode all {max_retry} attempts exhausted")
         self._track_usage(success=False)
@@ -147,7 +158,8 @@ Output ONLY the JSON object, no additional text or markdown formatting."""
         messages = self._build_messages(enhanced_prompt)
         request_kwargs = self._build_request_kwargs(messages, extra_body, timeout=timeout)
 
-        for attempt in range(max_retry):
+        attempt = 0
+        while attempt < max_retry:
             try:
                 start = time.time()
                 response = self.client.chat.completions.create(**request_kwargs)
@@ -171,7 +183,17 @@ Output ONLY the JSON object, no additional text or markdown formatting."""
                 return LLMResponse(content=result, reasoning=reasoning)
 
             except Exception as e:
-                logging.warning(f"[StructureClient] create mode attempt {attempt + 1}/{max_retry} failed: {type(e).__name__}: {e}")
+                if self._is_http_400_max_tokens_error(e):
+                    next_tokens = self._next_fallback_max_tokens(request_kwargs.get("max_tokens"))
+                    if next_tokens is not None:
+                        logging.warning(
+                            f"[StructureClient] create mode HTTP 400 max_tokens error; "
+                            f"stepping down max_tokens {request_kwargs.get('max_tokens')} -> {next_tokens}: {e}"
+                        )
+                        request_kwargs["max_tokens"] = next_tokens
+                        continue
+                attempt += 1
+                logging.warning(f"[StructureClient] create mode attempt {attempt}/{max_retry} failed: {type(e).__name__}: {e}")
 
         logging.error(f"[StructureClient] create mode all {max_retry} attempts exhausted")
         self._track_usage(success=False)

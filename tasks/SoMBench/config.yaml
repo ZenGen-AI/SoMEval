@@ -7,8 +7,8 @@ open_judge: rubric
 
 # Q4 开放分析题裁判预设版本（默认 v2）：
 # - v2 (default): claude-opus-5-5 + deepseek-v4.1-flash，通过阈值 avg >= 7.5
-#   （deepseek-v4.1-flash 预设 max_tokens=24576、timeout=420s 以适配长推理）
-# - v1 (legacy):  gpt-6-astra + claude-opus-5-5，通过阈值 avg >= 7.0（保留用于历史复现）
+#   （两个预设裁判均默认 temperature=0、max_tokens=32768、timeout=420s；遇到较低上限端点时自动 HTTP 400 步降）
+# - v1 (legacy):  gpt-6-astra + claude-opus-5-5，通过阈值 avg >= 7.0（保留用于历史复现，默认 max_tokens=32768）
 # 可在 experiment_config.yaml 中设 judge_version，或通过 CLI --judge-version v1|v2 切换。
 judge_version: v2
 
@@ -37,7 +37,8 @@ judge:
   max_workers: 8
 
 # 如需为两个 judge 分别指定独立端点（保留预设模型），只需填 api_key/api_url；
-# 如需彻底自定义 judge 模型，取消注释并填写 model_name 即可覆盖预设：
+# 如需显式指定 model_name：若与预设裁判同名，将自动继承该裁判的预设默认参数（temperature=0、
+# max_tokens=32768、timeout=420s 等），并仅由显式填写的字段覆盖；其他自定义模型同样支持：
 # judge1:
 #   model_name: claude-opus-5-5
 #   api_key: ${SOMBENCH_JUDGE1_API_KEY}
@@ -47,6 +48,6 @@ judge:
 #   model_name: deepseek-v4.1-flash
 #   api_key: ${SOMBENCH_JUDGE2_API_KEY}
 #   api_url: ${SOMBENCH_JUDGE2_API_URL}
-#   max_tokens: 24576
+#   max_tokens: 32768
 #   timeout: 420
 #   max_workers: 8

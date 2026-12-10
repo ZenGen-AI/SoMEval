@@ -60,7 +60,8 @@ class ContentClient(LLMClient):
         if extra_body:
             request_kwargs["extra_body"] = extra_body
 
-        for attempt in range(max_retry):
+        attempt = 0
+        while attempt < max_retry:
             try:
                 start = time.time()
 
@@ -76,9 +77,21 @@ class ContentClient(LLMClient):
                 if text:
                     self._record_usage(response, latency, success=True)
                     return LLMResponse(content=text, reasoning=reasoning)
+                attempt += 1
+                logging.warning(f"[ContentClient] generate attempt {attempt}/{max_retry} returned empty content")
 
             except Exception as e:
-                logging.warning(f"[ContentClient] generate attempt {attempt + 1} failed: {e}")
+                if self._is_http_400_max_tokens_error(e):
+                    next_tokens = self._next_fallback_max_tokens(request_kwargs.get("max_tokens"))
+                    if next_tokens is not None:
+                        logging.warning(
+                            f"[ContentClient] HTTP 400 max_tokens error; "
+                            f"stepping down max_tokens {request_kwargs.get('max_tokens')} -> {next_tokens}: {e}"
+                        )
+                        request_kwargs["max_tokens"] = next_tokens
+                        continue
+                attempt += 1
+                logging.warning(f"[ContentClient] generate attempt {attempt}/{max_retry} failed: {e}")
 
         logging.error(f"[ContentClient] generate all {max_retry} attempts exhausted, returning None.")
         self._track_usage(success=False)
