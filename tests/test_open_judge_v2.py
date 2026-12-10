@@ -509,10 +509,16 @@ def test_run_metric_stage_records_judge_metadata_v2_and_v1(
     assert all(row["pass_threshold"] == 7.5 for row in detailed_v2)
     assert all(row["judge_models"] == ["claude-opus-5-5", "deepseek-v4.1-flash"] for row in detailed_v2)
 
-    # Verify deepseek-v4.1-flash client config received safe max_tokens and timeout.
+    # Verify both v2 judge configs received unified 32768 max_tokens and >= 420s timeout.
+    opus_cfgs = [c for c in created_configs if c["model_name"] == "claude-opus-5-5"]
     ds_cfgs = [c for c in created_configs if c["model_name"] == "deepseek-v4.1-flash"]
+    assert len(opus_cfgs) == 1
+    assert opus_cfgs[0]["max_tokens"] == 32768
+    assert opus_cfgs[0]["temperature"] == 0.0
+    assert opus_cfgs[0]["timeout"] >= 420.0
     assert len(ds_cfgs) == 1
-    assert ds_cfgs[0]["max_tokens"] >= 20000
+    assert ds_cfgs[0]["max_tokens"] == 32768
+    assert ds_cfgs[0]["temperature"] == 0.0
     assert ds_cfgs[0]["timeout"] >= 420.0
 
     # --- Legacy v1 run ---

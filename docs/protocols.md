@@ -32,7 +32,7 @@ SoMEval 用「协议」统一控制一次评测**怎么问、怎么采样、怎�
 | `del_tom` | 0.6 | 0.95 | 32768 | true | **8** | extract_cot + 多数投票 | 多次采样投票，提升鲁棒性 |
 
 说明：
-- `max_tokens=32768` 是给本地 vLLM 的；部分云端 API（如 dashscope qwen3-8b）上限是 8192，需自行注意端点限制。
+- `max_tokens=32768` 四协议统一（与 `src/evaluation/protocols.py` 及 `LLMClient` 默认一致）；若个别云端 API（如 dashscope qwen3-8b，上限 8192）因 `max_tokens` 返回 HTTP 400，客户端会自动按 `32768 → 24576 → 16384 → 8192` 步降重试。
 - `enable_thinking=false`（仅 direct）时会在请求里带 `extra_body: {enable_thinking: false, chat_template_kwargs: {enable_thinking: false}}`。
 - 重复次数由 `n_samples` 派生，**忽略 config 里的 repeats**：direct/direct_think/cot 跑 1 次，del_tom 跑 8 次。
 

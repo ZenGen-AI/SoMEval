@@ -167,6 +167,38 @@ class LLMClient:
             timeout=float(config.get("timeout", 1200.0)),
         )
 
+    MAX_TOKENS_FALLBACK_LADDER: Tuple[int, ...] = (32768, 24576, 16384, 8192)
+
+    @staticmethod
+    def _is_http_400_max_tokens_error(exc: Exception) -> bool:
+        """判断是否属于端点拒绝 max_tokens 参数触发的 HTTP 400 错误。"""
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            status = getattr(exc, "code", None)
+        is_400 = isinstance(exc, openai.BadRequestError) or status == 400
+        if not is_400:
+            return False
+        parts = [str(exc)]
+        for attr in ("message", "body"):
+            val = getattr(exc, attr, None)
+            if val is not None:
+                parts.append(str(val))
+        return "max_tokens" in " ".join(parts).lower()
+
+    @classmethod
+    def _next_fallback_max_tokens(cls, current_max_tokens: Optional[int]) -> Optional[int]:
+        """按 32768 -> 24576 -> 16384 -> 8192 阶梯返回下一档更小的 max_tokens。"""
+        if current_max_tokens is None:
+            return None
+        try:
+            cur = int(current_max_tokens)
+        except (TypeError, ValueError):
+            return None
+        for candidate in cls.MAX_TOKENS_FALLBACK_LADDER:
+            if candidate < cur:
+                return candidate
+        return None
+
     # -----------------------------------------------------------------------
     # Request helpers (shared by Content / Structure clients)
     # -----------------------------------------------------------------------

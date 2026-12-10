@@ -4,10 +4,10 @@
 
 | protocol     | temperature | top_p | max_tokens | enable_thinking | n_samples |
 |--------------|-------------|-------|------------|-----------------|-----------|
-| direct       | 0.0         | 0.95  | 8192       | False           | 1         |
-| direct_think | 0.6         | 0.95  | 8192       | True            | 1         |
-| cot          | 0.6         | 0.95  | 8192       | True            | 1         |
-| del_tom      | 0.6         | 0.95  | 8192       | True            | 8         |
+| direct       | 0.0         | 0.95  | 32768      | False           | 1         |
+| direct_think | 0.6         | 0.95  | 32768      | True            | 1         |
+| cot          | 0.6         | 0.95  | 32768      | True            | 1         |
+| del_tom      | 0.6         | 0.95  | 32768      | True            | 8         |
 
 协议还决定:
 - system prompt 风格:direct/direct_think 走"裸答"(直接输出最终答案、不解释);
@@ -32,12 +32,12 @@ PROTOCOLS = ("direct", "direct_think", "cot", "del_tom")
 AGENT_PREDICTOR = "agent"
 AGENT_EXTRACTOR = "agent"
 
-# 与历史 sampling_params_for_v4 一致的权威采样参数表。
+# 与 docs/protocols.md 对齐的权威采样参数表。
 _SAMPLING: Dict[str, Dict[str, Any]] = {
-    "direct": dict(temperature=0.0, top_p=0.95, max_tokens=8192, n_samples=1, enable_thinking=False),
-    "direct_think": dict(temperature=0.6, top_p=0.95, max_tokens=8192, n_samples=1, enable_thinking=True),
-    "cot": dict(temperature=0.6, top_p=0.95, max_tokens=8192, n_samples=1, enable_thinking=True),
-    "del_tom": dict(temperature=0.6, top_p=0.95, max_tokens=8192, n_samples=8, enable_thinking=True),
+    "direct": dict(temperature=0.0, top_p=0.95, max_tokens=32768, n_samples=1, enable_thinking=False),
+    "direct_think": dict(temperature=0.6, top_p=0.95, max_tokens=32768, n_samples=1, enable_thinking=True),
+    "cot": dict(temperature=0.6, top_p=0.95, max_tokens=32768, n_samples=1, enable_thinking=True),
+    "del_tom": dict(temperature=0.6, top_p=0.95, max_tokens=32768, n_samples=8, enable_thinking=True),
 }
 
 # 复用与 prompts.extract_boxed 相同的正则(此处独立定义以避免与 prompts.py 循环导入)。

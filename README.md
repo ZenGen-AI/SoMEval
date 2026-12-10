@@ -128,8 +128,8 @@ SoMBench 的 Q4 开放分析题采用 story-aware rubric 双裁判取均分，�
 
 | 版本 | 裁判组合（`judge_models`） | 通过阈值（`pass_threshold`） | 说明 |
 |---|---|---|---|
-| **`v2`（默认）** | `claude-opus-5-5` + `deepseek-v4.1-flash` | `avg >= 7.5` | 默认版本；`deepseek-v4.1-flash` 自动使用 `max_tokens=24576`、`timeout=420s` 以容纳长推理 token |
-| **`v1`（历史兼容）** | `gpt-6-astra` + `claude-opus-5-5` | `avg >= 7.0` | 保留用于复现历史评测口径 |
+| **`v2`（默认）** | `claude-opus-5-5` + `deepseek-v4.1-flash` | `avg >= 7.5` | 默认版本；双裁判统一 `temperature=0`、`max_tokens=32768`、`timeout=420s`，遇端点限制时 HTTP 400 自动步降 `32768→24576→16384→8192` |
+| **`v1`（历史兼容）** | `gpt-6-astra` + `claude-opus-5-5` | `avg >= 7.0` | 保留用于复现历史评测口径（`max_tokens=32768` 防推理截断，模型与阈值不变） |
 
 切换与配置方式：
 
