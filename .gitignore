@@ -53,7 +53,6 @@ ENV/
 
 # Local-only (omit from upstream eval_code)
 scripts/*
-!scripts/sync_to_tomresults.py
 experiment_configs/
 logs/
 __pycache__/
@@ -77,3 +76,14 @@ figures/
 # Generated report outputs (regenerable via scripts/report tools)
 report/v4p2_review_filter/
 v5.3/
+
+# Local credentials, private configurations, and pipeline artifacts
+.env.*
+!.env.example
+*.local.yaml
+*.local.yml
+*.pem
+*.key
+feedback_output/
+filter_output/
+tables/

@@ -72,7 +72,7 @@
 - **判分**：规则；grouped 要求每个子问各对。
 
 #### FanToM — 对话信念 + 信息可达性
-- **来源**：skywalker023/fantom（经 TomTraining/PureToMDatasets 中转），来自虚构小说对话 + ToM 标注。
+- **来源**：skywalker023/fantom，来自虚构小说对话 + ToM 标注，使用标准化后的数据格式。
 - **能力**：事实 QA、信念 QA、可答性（问题是否可答）、信息可达性（角色能否获得某信息）。
 - **题型**：`mcq_single`（含 yes/no 二元）。
 - **改造**（`convert_fantom.py`）：按 `set_id` 从原始 `fantom_v1.json` 取回 `fact_question / fact_answer / short_context` 三字段补进 meta（行数与答案编码不变）；按题型拼前缀（Answerability 用 `Target:`，Info-Accessibility 用 `Information:`），选项编码 A/B/C/D。

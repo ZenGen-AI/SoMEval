@@ -1,0 +1,44 @@
+# Filter 评估模块配置示例（V3 数据飞轮）
+# 使用方法：
+#   1. 复制此文件为 config.yaml
+#   2. 设置 API 环境变量并填写模型名称
+#   3. 选择要评估的数据集
+
+datasets:
+  - BigToM
+  # - EmoBench
+  # - FanToM
+  # - HiToM
+  # - SocialIQA
+  # - ToMBench
+
+models:
+  strong:
+    api_url: ${OPENAI_BASE_URL}
+    api_key: ${OPENAI_API_KEY}  # 推荐使用环境变量
+    model_name: your-strong-model
+    max_workers: 2
+    temperature: 0.6
+    max_tokens: 8192
+    enable_thinking: false
+    system_prompt: ""
+
+  simple:
+    api_url: ${OPENAI_BASE_URL}
+    api_key: ${OPENAI_API_KEY}  # 推荐使用环境变量
+    model_name: your-simple-model
+    max_workers: 2
+    temperature: 0.6
+    max_tokens: 8192
+    enable_thinking: false
+    system_prompt: ""
+
+paths:
+  input_root: train_datasets      # 输入数据集根目录
+  output_root: filter_output      # 输出结果根目录
+
+sampling:
+  enabled: true                   # 是否启用采样
+  max_samples: 10                 # 最大采样数（调试时使用，生产环境设为 0 或更大值）
+
+max_iter: 2                       # 最大迭代次数
