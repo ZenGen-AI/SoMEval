@@ -1,108 +1,106 @@
-# SoMEval 使用说明
+# SoMEval
 
-面向心智理论（Theory-of-Mind）及相关社会认知基准的标准化 QA **代码评测框架**。
+**English** | [简体中文](README_zh.md)
 
-框架提供模型预测、自动判分、指标聚合、可视化和报告生成能力，全部用根目录的 `python run_*.py` 一键驱动，配置即用、无需改代码：
+A standardized question-answering evaluation framework for Theory of Mind and social cognition benchmarks. SoMEval supports model prediction, automatic judging, metric aggregation, visualization, reporting, and a feedback-driven data synthesis and quality filtering workflow.
 
-| 流水线 | 入口 | 配置 | 作用 |
+| Workflow | Entry point | Configuration | Purpose |
 |---|---|---|---|
-| **评测** | `python run_eval.py` | `experiment_config.yaml` | 对模型在各数据集上跑预测 → 判分 → 出图 |
-| 报告 | `python report/generate_*.py` | `report/tables_config.yaml` | 把评测结果汇总成 Markdown 表格 / HTML 报告 |
+| Evaluation | `python run_eval.py` | `experiment_config.yaml` | Predict, judge, aggregate metrics, and plot results |
+| Feedback | `python run_feedback.py` | `feedback/config.yaml` | Diagnose model failures, synthesize samples, and remove test overlaps and duplicates |
+| Filter | `python run_filter.py` | `filter/config.yaml` | Assess difficulty and answerability, detect shortcuts, repair samples, and export training data |
+| Reports | `python report/generate_*.py` | `report/tables_config.yaml` | Generate Markdown tables and HTML reports |
 
----
+## Contents
 
-## 目录
+- [Installation and datasets](#installation-and-datasets)
+- [Standard data format](#standard-data-format)
+- [Evaluation](#evaluation)
+- [Feedback: synthesize data from model failures](#feedback-synthesize-data-from-model-failures)
+- [Filter: assess and repair training data](#filter-assess-and-repair-training-data)
+- [Repository structure](#repository-structure)
+- [Adding datasets and models](#adding-datasets-and-models)
+- [Troubleshooting](#troubleshooting)
+- [Documentation](#documentation)
 
-- [安装](#安装)
-- [标准数据格式](#标准数据格式)
-- [一、评测流水线 `run_eval.py`](#一评测流水线-run_evalpy)
-  - [第一步：配置模型](#第一步配置模型)
-  - [第二步：运行评测](#第二步运行评测)
-  - [第三步：查看结果](#第三步查看结果)
-  - [第四步：可视化出图](#第四步可视化出图)
-  - [第五步：生成对比表格](#第五步生成对比表格)
-  - [接入不同模型](#接入不同模型)
-- [仓库结构](#仓库结构)
-- [新增数据集 / 模型](#新增数据集--模型)
-- [常见问题](#常见问题)
-- [文档索引](#文档索引)
+## Installation and datasets
 
----
-
-## 安装
+Use Python 3.10 or later, preferably in a virtual environment:
 
 ```bash
-pip install -r requirements.txt
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-框架支持任何兼容 OpenAI API 的模型（本地 vLLM、DeepSeek、OpenAI、通义千问等）。
+Download normalized datasets by supplying the dataset repository ID:
 
----
+```bash
+bash download_datasets.sh <dataset-repository-id>
+# Alternatively:
+DATASET_REPO=<dataset-repository-id> bash download_datasets.sh
+```
 
-## 标准数据格式
+You can also place your own normalized Parquet files under `datasets/<dataset>/`. Dataset files are distributed separately from this code repository. See [the dataset overview](docs/datasets.md) for sources, transformations, and judging methods.
 
-所有数据集在评测前都已**归一化**为统一 schema，存放在 `datasets/<数据集名>/`（parquet）：
+SoMEval works with OpenAI-compatible APIs, including local inference servers. Store API credentials in environment variables and reference them as `${ENV_VAR}` in YAML. Configure the endpoint for your provider:
+
+```bash
+export OPENAI_API_KEY='your-api-key'
+export OPENAI_BASE_URL='http://127.0.0.1:8000/v1'
+```
+
+For a local server without authentication, use a dummy key such as `not-needed`. Local overrides can be stored in ignored `*.local.yaml` files. For example:
+
+```bash
+cp experiment_config.yaml experiment_config.local.yaml
+python run_eval.py --experiment-config experiment_config.local.yaml
+```
+
+## Standard data format
+
+All datasets use a common schema before evaluation:
 
 ```json
 {
-  "story": "背景故事文本",
-  "question": "问题文本",
+  "story": "Background story",
+  "question": "Question text",
   "answer": {
-    "correct_answers": ["正确答案"],
-    "wrong_answers": ["错误选项1", "错误选项2"]
+    "correct_answers": ["Correct answer"],
+    "wrong_answers": ["Distractor 1", "Distractor 2"]
   },
   "meta": {
-    "id": "可选的样本ID",
-    "...": "其他分组字段（如 ability / dimension / lang）"
+    "id": "optional-sample-id",
+    "ability": "optional grouping field",
+    "lang": "en"
   }
 }
 ```
 
-- `correct_answers` 永远是字符串列表。
-- `wrong_answers` 为空 → **开放题**（模型输出自由文本，由 judge 判分）。
-- `wrong_answers` 非空 → **选择题**（模型输出选项字母，规则判分）。
-- 题型自动判定：无干扰项且唯一正确答案 = `open`；多个正确答案 = `mcq_multi`；否则 = `mcq_single`。
-- `mcq_grouped`（多问合并）：一个 prompt 内含多道子问题（如 EmoBench EU 的「情绪 + 原因」两问），由数据集的 `prepare_samples` 钩子预先打包，规则判分要求每个子问题各对才算整体对。详见 [docs/add_new_dataset.md](docs/add_new_dataset.md)。
-- 数据集专属的分组字段放进 `meta`，可视化和分组指标会自动用到。
+- `correct_answers` is always a list of strings.
+- Without distractors, a question with one correct answer is open-ended (`open`). The dataset selects its judging method.
+- Questions with multiple correct answers use `mcq_multi`; other choice questions use `mcq_single`.
+- `mcq_grouped` bundles multiple subquestions into one prompt. Every subquestion must be correct for the whole item to pass. EmoBench uses this for paired emotion and cause questions.
+- Dataset-specific grouping fields belong in `meta`. Metrics and visualizations use these fields.
 
-> **复刻原论文 prompt（可选）**：默认 prompt 由框架按协议统一生成；若某数据集需要忠实复刻原论文的题面排版 / system prompt，可在 `tasks/<数据集>/prompt.py` 提供 `build_prompt` / `build_system_prompt` / `prepare_samples` 钩子（约定式加载，缺省回退通用实现）。当前 19 个数据集均已接入 `prompt.py`，其中 EmoBench 额外用 `prepare_samples` 把 EU 子集合并为 `mcq_grouped` 多问。详见 [docs/add_new_dataset.md](docs/add_new_dataset.md)。
+Dataset prompt hooks live in `tasks/<dataset>/prompt.py`: `build_prompt`, `build_system_prompt`, and optional `prepare_samples`. Missing hooks fall back to the generic implementation. All 19 datasets include prompt modules. See [adding a dataset](docs/add_new_dataset.md) for the hook contracts.
 
-> 📚 **数据集总览**：19 个数据集各自考察什么、从哪个原始数据集**改造**而来、以及如何评测，集中整理在 **[docs/datasets.md](docs/datasets.md)**。
+## Evaluation
 
----
+### 1. Configure models and datasets
 
-## 一、评测流水线 `run_eval.py`
-
-整体流程：
-
-```
-配置 experiment_config.yaml
-        ↓
-  python run_eval.py            ← 预测 → 判分 → 出图（结果存 results/、图存 figures/）
-        ↓
-python report/generate_*.py     ← 汇总成 Markdown 表格 / HTML 报告（存 tables/）
-```
-
-框架自动完成：加载数据 →（可选）数据集 `prepare_samples` 预处理 → 按协议（或数据集自定义 `prompt.py`）构造 Prompt → 并发调用模型 → 判分（选择题 / grouped 多问走规则判分，开放题走 LLM judge）→ 汇总指标 → 多轮取平均 → 出图。
-
-### 第一步：配置模型
-
-所有评测配置都在根目录的 `experiment_config.yaml`：
+Edit `experiment_config.yaml`:
 
 ```yaml
-# ── 被测模型（只填连接相关参数）────────────────────────────
 llm:
-  model_name: MyModel        # 自定义名称，同时是 results/ 下的目录名
-  api_key: not-needed        # 本地服务填 not-needed；云端 API 填真实 key（支持 ${ENV_VAR}）
-  api_url: http://0.0.0.0:8000/v1
-  max_workers: 16            # 并发线程数；云端 API 撞限流就调小（如 3~8）
+  model_name: MyModel
+  api_key: ${OPENAI_API_KEY}
+  api_url: ${OPENAI_BASE_URL}
+  max_workers: 16
 
-# ── 评测协议（采样参数 / system prompt / extractor / 投票全部由协议驱动）──
-protocol: cot                # direct | direct_think | cot | del_tom，详见 docs/protocols.md
-
-# ── 评测阶段与数据集 ──────────────────────────────────────
-stage: all                   # predict（只推理）| metric（只判分）| visualize（只出图）| all
-datasets:                    # run_eval.py 批量评测的数据集列表
+protocol: cot                  # direct | direct_think | cot | del_tom
+stage: all                     # predict | metric | visualize | all
+datasets:
   - BigToM
   - EmoBench
   - FanToM
@@ -110,269 +108,257 @@ datasets:                    # run_eval.py 批量评测的数据集列表
   - SocialIQA
   - ToMBench
 
-# ── 实验参数 ──────────────────────────────────────────────
-max_samples: 0               # 0 = 跑全量；调试时可设 3~30（固定随机种子，可复现）
-normalized_datasets_path: datasets   # 标准化数据集根目录
-results_path: results        # 预测/判分结果根目录
-figures_path: figures        # visualize 阶段出图根目录
+max_samples: 0                 # 0 = all samples; use 3–30 for a quick check
+normalized_datasets_path: datasets
+results_path: results
+figures_path: figures
 ```
 
-> **关键点**
-> - `model_name` 决定结果存哪个目录，不同模型必须用不同名称。
-> - **温度 / max_tokens / 是否思考 / 重复次数（= 协议的 n_samples）全部由 `protocol` 决定**，`llm` 段只保留连接信息，避免手动设错。各协议的参数与 prompt 详见 [docs/protocols.md](docs/protocols.md)。
-> - 选择题走规则判分（提取 `\boxed{}` 比对字母），**不需要 judge 模型**。开放题的判分方式由**数据集自己**在 `tasks/<数据集>/config.yaml` 的 `open_judge` 字段选择（`f1` / `llm_simple` / `rubric`），需要 judge 模型时在同一文件里配 `judge` / `judge1` / `judge2`，与被测模型解耦。详见 [docs/add_new_dataset.md](docs/add_new_dataset.md)。
+Use a different `model_name` for each evaluated model: it determines the result directory. The checked-in configuration limits evaluation to 40 samples per dataset; set `max_samples: 0` for a full run. Subsampling uses a fixed seed.
 
-#### SoMBench Q4 开放题裁判版本（`v2` 默认 vs `v1` 历史兼容）
+The selected protocol controls temperature, token limits, thinking, system instructions, answer extraction, and the number of samples. Keep connection settings in `llm`; see [protocol details](docs/protocols.md) for the sampling presets.
 
-SoMBench 的 Q4 开放分析题采用 story-aware rubric 双裁判取均分，支持通过 `judge_version` 切换预设版本：
+Choice questions use rule-based extraction of `\boxed{}` answers and need no judge model. Open-ended judging is configured independently in `tasks/<dataset>/config.yaml`, using `f1`, `llm_simple`, or `rubric`, with judge credentials where required.
 
-| 版本 | 裁判组合（`judge_models`） | 通过阈值（`pass_threshold`） | 说明 |
-|---|---|---|---|
-| **`v2`（默认）** | `claude-opus-5-5` + `deepseek-v4.1-flash` | `avg >= 7.5` | 默认版本；双裁判统一 `temperature=0`、`max_tokens=32768`、`timeout=420s`，遇端点限制时 HTTP 400 自动步降 `32768→24576→16384→8192` |
-| **`v1`（历史兼容）** | `gpt-6-astra` + `claude-opus-5-5` | `avg >= 7.0` | 保留用于复现历史评测口径（`max_tokens=32768` 防推理截断，模型与阈值不变） |
-
-切换与配置方式：
+For local inference, start an OpenAI-compatible server and point `api_url` at it:
 
 ```bash
-# 默认使用 v2（claude-opus-5-5 + deepseek-v4.1-flash，avg >= 7.5）
+vllm serve /path/to/model --port 8000
+# For a Qwen model with reasoning support:
+vllm serve /path/to/Qwen3-8B --port 8000 --reasoning-parser qwen3
+curl http://127.0.0.1:8000/v1/models
+```
+
+See [model integration](docs/add_new_model.md) for provider examples. For agent evaluation, use the template and contract described in [agent evaluation](docs/agent_eval.md):
+
+```bash
+python run_eval.py --experiment-config experiment_config_agent.yaml
+```
+
+### 2. Run the pipeline
+
+```bash
+# All datasets listed in the experiment configuration:
 python run_eval.py
 
-# 通过 CLI 切换到 v1 历史预设（同样适用于 tasks/SoMBench/run.py）
+# A single dataset:
+python tasks/ToMBench/run.py
+```
+
+Choose the stage in the configuration:
+
+| Stage | Behavior |
+|---|---|
+| `predict` | Generate `prediction.jsonl` |
+| `metric` | Judge existing predictions and write metrics |
+| `visualize` | Plot existing metrics |
+| `all` | Predict, judge, and visualize |
+
+Metric and visualization stages reuse the latest experiment. Select an existing experiment explicitly with:
+
+```bash
+python run_eval.py --exp-dir <experiment-suffix>
+```
+
+### SoMBench Q4 rubric judges
+
+SoMBench Q4 uses story-aware rubric scoring and averages two judges. The `judge_version` preset chooses models and the passing threshold:
+
+| Version | Judges | Passing threshold |
+|---|---|---|
+| `v2` (default) | `claude-opus-5-5` + `deepseek-v4.1-flash` | Average score ≥ 7.5 |
+| `v1` (legacy) | `gpt-6-astra` + `claude-opus-5-5` | Average score ≥ 7.0 |
+
+```bash
 python run_eval.py --judge-version v1
 python tasks/SoMBench/run.py --judge-version v1
 ```
 
-- **配置切换**：也可在 `experiment_config.yaml` 或 `tasks/SoMBench/config.yaml` 中设置 `judge_version: v1`（优先级：CLI `--judge-version` > `experiment_config.yaml` > `tasks/SoMBench/config.yaml` > 默认 `v2`）。
-- **凭证环境变量**：优先读取每裁判配置 / `SOMBENCH_JUDGE{1,2}_API_{KEY,URL}`，回退到共享 `SOMBENCH_JUDGE_API_{KEY,URL}`，再回退到标准 `OPENAI_API_KEY` / `OPENAI_BASE_URL`。
-- **手动覆盖**：在 `tasks/SoMBench/config.yaml` 中显式设置 `open_threshold`、`judge1`/`judge2` 或 `judges` 时，仍以显式配置为准。
-- **结果追溯**：每次判分都会在 `metrics.json`（`judge_metadata`）与 `detailed_metrics.jsonl` 中记录 `judge_version`、`judge_models` 和 `pass_threshold`。
+Version precedence is CLI, experiment configuration, dataset configuration, then the default `v2`. Explicit judge settings and `open_threshold` override preset values. Preset judges use temperature 0, a 32,768-token budget, and a 420-second timeout. Compatible token-limit errors trigger step-down retries at 24,576, 16,384, and 8,192 tokens.
 
-### 第二步：运行评测
+Credentials resolve from explicit per-judge settings, `SOMBENCH_JUDGE{1,2}_API_{KEY,URL}`, shared `SOMBENCH_JUDGE_API_{KEY,URL}`, and finally `OPENAI_API_KEY` / `OPENAI_BASE_URL`. Judge version, model names, and passing threshold are recorded with the results. See [the dataset configuration](tasks/SoMBench/config.yaml).
+
+### 3. Inspect results
+
+```text
+results/<dataset>/<model_name>/exp_<timestamp>/
+├── config.json              # Experiment configuration with credentials redacted
+├── prediction.jsonl         # Raw predictions and sample context
+├── detailed_metrics.jsonl   # Per-sample judging results
+└── metrics.json             # Aggregated metrics
+```
+
+`prediction.jsonl` stores identifiers, story, question, answer choices, shuffled option mappings, prompt, protocol, and raw output in `pred.content` / `pred.reasoning`. Judgments such as `is_correct` belong to metric outputs. `metrics.json` contains averaged metrics in `avg_metrics`; per-repeat judgments are stored in `detailed_metrics.jsonl`. The `by_*` fields expose dataset-specific groups.
+
+### 4. Visualize and report
+
+The visualization stage reads metrics without dataset-specific plotting code. It creates group bar charts, heatmaps for composite groups, rubric score charts, and judge comparison plots when applicable. Multiple result paths enable model comparisons.
 
 ```bash
-# 跑全部数据集（datasets 列表）
-python run_eval.py
+python -m src.visualization \
+  --results results/SoMBench/MyModel/exp_xxxx --out figures/SoMBench
 
-# 只跑某一个数据集（同样从 experiment_config.yaml 读 protocol/stage）
-python tasks/ToMBench/run.py
+python report/generate_dataset_tables.py
+python report/generate_summary.py
+python report/generate_html_report.py
 ```
 
-**分阶段运行**——改 `experiment_config.yaml` 里的 `stage` 再运行：
+Use `report/tables_config.yaml` to choose result paths, datasets, models, display names, and experiment suffixes. Generated reports go to `tables/` by default. See [visualization](docs/visualization.md), [tables](docs/generate_tables.md), and [summaries](docs/generate_summary.md).
 
-| stage | 作用 |
-|---|---|
-| `predict` | 只推理，产出 `prediction.jsonl`（适合先攒预测） |
-| `metric` | 对已有预测重新判分（复用最新 exp 目录），产出 `metrics.json` |
-| `visualize` | 按 `metrics.json` 出图到 `figures/<数据集>/<模型>/` |
-| `all` | 预测 + 判分 + 出图，端到端 |
+## Feedback: synthesize data from model failures
 
-```bash
-# metric / visualize 复用最新实验目录；也可用 --exp-dir 指定已有目录
-python run_eval.py --exp-dir 20260516_230618
-```
+Feedback turns evaluation mistakes into new training candidates:
 
-### 第三步：查看结果
+1. Load incorrect predictions from one or more model runs.
+2. Diagnose failure patterns by ability or dimension.
+3. Synthesize new samples from diagnosis reports.
+4. Remove overlaps with the test set and duplicates within the candidates using MinHash LSH and Jaccard similarity.
+5. Write datasets and a summary report.
 
-```
-results/
-└── {数据集}/
-    └── {model_name}/
-        └── exp_{时间戳}/
-            ├── config.json       # 本次实验配置（api_key/api_url 已自动脱敏）
-            ├── metrics.json       # 汇总指标
-            └── prediction.jsonl   # 每条样本的预测详情
-```
-
-**`metrics.json` 结构**：
-
-```json
-{
-  "avg_metrics": {
-    "accuracy": 0.7340, "correct": 743, "total": 1012,
-    "by_ability": { "Belief: Content false beliefs": 0.71 },
-    "per_sample_results": [ { "sample_id": "...", "is_correct": true, "error_reason": null, "prompt_type": "mcq_single" } ]
-  },
-  "all_metrics": [ { "accuracy": 0.7321, "correct": 741, "total": 1012, "per_sample_results": [ ... ] } ]
-}
-```
-
-- `avg_metrics`：多轮平均指标，含各分组准确率（`by_*` 随数据集而异）。
-- `all_metrics`：每一轮的原始指标 + 逐样本判分结果 `per_sample_results`。
-
-**`prediction.jsonl` 结构**（每行一条，只存**原始模型输出**，判分在 metric 阶段做）：
-
-```json
-{
-  "sample_id": "emo_0001",
-  "sample_index": 0,
-  "repeat": 0,
-  "prompt_type": "mcq_single",
-  "story": "...", "question": "...",
-  "correct_answers": ["..."], "wrong_answers": ["..."],
-  "options": {"A": "...", "B": "..."},
-  "correct_letters": ["B"], "wrong_letters": ["A", "C"],
-  "shuffle_seed": 123456,
-  "prompt": "Read the following story...",
-  "pred": { "content": "...\\boxed{B}", "reasoning": "..." },
-  "meta": {"ability": "..."},
-  "protocol": "cot", "extractor": "cot"
-}
-```
-
-> `pred.content` 是模型的原始文本输出；`pred.reasoning` 是 thinking 模式下剥离出的思考过程。
-> `is_correct` / `error_reason` 不在这里——它们是判分结果，落在 `metrics.json` 的 `per_sample_results`。
-
-### 第四步：可视化出图
-
-`visualize` 阶段（或 `python -m src.visualization`）是**数据集无关**的：它只读 `metrics.json` 里的 `by_*` 分组指标，自动出图到 `figures/<数据集>/<模型>/`：
-
-- 每个 `by_*` 分组 → 柱状图（带样本数）；含 `|` 的复合键 → 热力图；
-- 开放题的 rubric 打分 → 平均分柱状图；多 judge → 一致性散点 + Bland-Altman；
-- 传入多个 `--results` → 额外出多模型对比图 / 雷达图。
-
-```bash
-# 单模型出图
-python -m src.visualization --results results/SoMBench/Qwen3-8B/exp_xxxx --out figures/SoMBench
-# 多模型对比（传多个 --results）
-python -m src.visualization --results results/SoMBench/A/exp_xxx results/SoMBench/B/exp_yyy --out figures/SoMBench
-```
-
-详见 [docs/visualization.md](docs/visualization.md)。
-
-### 第五步：生成对比表格
-
-```bash
-python report/generate_dataset_tables.py   # 各数据集详细表 → tables/{数据集}/基础指标.md + 其他指标.md
-python report/generate_summary.py          # 跨数据集汇总表 → tables/SUMMARY.md
-python report/generate_html_report.py      # 可选：交互式 HTML 报告（带热力图）→ tables/report.html
-```
-
-用 `report/tables_config.yaml` 控制进表的模型/数据集：
+Edit `feedback/config.yaml` or copy `feedback/config.example.yaml` to an ignored local configuration. Set the synthesis model name, result model names, target dataset, and desired sample counts:
 
 ```yaml
-results_dir: results
-output_dir: tables
-exp_suffix:                 # 不填则取最新一次实验
-dataset:                    # 不填则处理所有数据集
-  - ToMBench
-models:                     # 不填则处理所有模型；display 是表里显示的名称
-  - name: Qwen3-8B          # 与 experiment_config.yaml 的 model_name 一致
-    display: Qwen3-8B-Think
+stage: all                    # all | load | diagnose | synth | dedupe
+max_bad_cases: 0
+synthesis_model:
+  model_name: your-synthesis-model
+  api_key: ${OPENAI_API_KEY}
+  api_url: ${OPENAI_BASE_URL}
+  max_workers: 16
+  max_tokens: 32768
+  temperature: 0.6
+  enable_thinking: false
+output_path: feedback_output
+predictions_root: results
+leakage_guard:
+  test_root: datasets
+  threshold: 0.6
+  internal_threshold: 0.85
+  num_perm: 128
+  ngram: 4
+synthesis_datasets:
+  - name: ToMBench
+    target_samples: 50
+    samples_per_report: 5
+    models:
+      - name: MyModel
+        exp: null             # null selects the latest experiment
 ```
 
-> 对比多个模型：用不同 `model_name` 各跑一次评测，结果自动存进不同目录，生成表格时并排展示。
+```bash
+python run_feedback.py
+# Or select a private local configuration:
+python run_feedback.py --config feedback/config.local.yaml
+```
 
-### 接入不同模型
+`load` and `dedupe` operate locally without model credentials. Use `diagnose` or `synth` to resume from intermediate files. Provide the normalized test data at `leakage_guard.test_root` before deduplication.
 
-**本地 vLLM**：
+Final datasets are written to `feedback_output/datasets/<dataset>.parquet`, intermediate files to `feedback_output/_intermediate/`, and the report to `feedback_output/SUMMARY.md`. Dedicated synthesis schemas cover BigToM, EmoBench, FanToM, HiToM, SocialIQA, ToMBench, and SoMBench; other datasets use the fallback schema. See [the Feedback guide](feedback/README.md) and [workflow overview](feedback/OVERVIEW.md).
+
+## Filter: assess and repair training data
+
+Filter evaluates each Parquet split, assigns quality labels, repairs unsuitable samples, and exports retained training data. The pipeline uses:
+
+1. A simple model for pass@k difficulty estimates.
+2. A strong model for answerability checks.
+3. Shortcut probes that remove the story, question, or options.
+4. Iterative repair of easy, unanswerable, or shortcut-dependent samples.
+5. Finalization that retains `hard` and `medium` samples.
+
+Place input files under `train_datasets/<dataset>/*.parquet`. To filter Feedback output, copy each generated Parquet file into the corresponding dataset directory, for example:
 
 ```bash
-vllm serve /path/to/model --port 8000                                   # 普通模型
-vllm serve /path/to/Qwen3-8B --port 8000 \
-    --reasoning-parser qwen3                                            # 支持 thinking 的模型
+mkdir -p train_datasets/ToMBench
+cp feedback_output/datasets/ToMBench.parquet train_datasets/ToMBench/synthetic.parquet
 ```
 
 ```yaml
-llm:
-  model_name: Qwen3-8B
-  api_key: not-needed
-  api_url: http://0.0.0.0:8000/v1
-# 是否走 thinking 由协议决定：direct 关闭、其余开启
+datasets:
+  - BigToM
+models:
+  strong:
+    model_name: your-strong-model
+    api_key: ${OPENAI_API_KEY}
+    api_url: ${OPENAI_BASE_URL}
+  simple:
+    model_name: your-simple-model
+    api_key: ${OPENAI_API_KEY}
+    api_url: ${OPENAI_BASE_URL}
+paths:
+  input_root: train_datasets
+  output_root: filter_output
+sampling:
+  enabled: true
+  max_samples: 10
+pass_k: 3
+shortcut_k: 3
+repair_enabled: true
+max_iter: 2
 ```
 
-确认服务正常：`curl http://0.0.0.0:8000/v1/models`
+The checked-in config and `filter/config.example.yaml` include additional model options. Increase or disable sampling for full runs. Each model role can use its own credentials and endpoint.
 
-**云端 OpenAI 兼容 API**：
-
-| 服务 | api_url | 常用 model_name |
-|---|---|---|
-| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` |
-| OpenAI | `https://api.openai.com/v1` | `gpt-4o` |
-| 通义千问 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen3-8b` / `qwen-max` |
-| 智谱 AI | `https://open.bigmodel.cn/api/paas/v4` | `glm-4` |
-| 月之暗面 | `https://api.moonshot.cn/v1` | `moonshot-v1-8k` |
-
-```yaml
-llm:
-  model_name: deepseek-chat
-  api_key: ${DEEPSEEK_API_KEY}      # 或直接填 key（注意别提交到 git）
-  api_url: https://api.deepseek.com/v1
-  max_workers: 8                    # 云端并发建议降低，撞限流再调小
-protocol: cot
+```bash
+python run_filter.py
+python run_filter.py --config filter/config.local.yaml
 ```
 
-> ⚠️ 部分云端 API 有约束：dashscope qwen3-8b 的 `max_tokens` 上限是 8192，且 thinking 开启时只能流式调用——配 judge 时记得在 `judge1` 里写 `enable_thinking: false` 和 `max_tokens: 8192`。
+Results include `filter_output/_intermediate/<dataset>/split_<split>/eval_iter<N>/`, retained data at `filter_output/datasets/<dataset>_filtered.parquet`, and `filter_output/SUMMARY_REPORT.md`. Logs are written to `logs/`. See [the Filter guide](filter/README.md), [evaluators](filter/eval/README.md), and [repair](filter/repair/README.md).
 
-更多细节见 [docs/add_new_model.md](docs/add_new_model.md)。
-
----
-
-## 仓库结构
+## Repository structure
 
 ```text
 SoMEval/
-├── experiment_config.yaml     # 评测配置
-├── run_eval.py                # 评测入口
-├── requirements.txt
+├── README.md / README_zh.md   # English and Chinese entry points
+├── run_eval.py               # Evaluation
+├── run_feedback.py           # Failure diagnosis and data synthesis
+├── run_filter.py             # Quality filtering and repair
+├── experiment_config*.yaml   # Model and agent evaluation configurations
 ├── src/
-│   ├── evaluation/            # 评测核心
-│   │   ├── pipeline.py        # 三阶段编排（predict/metric/visualize）
-│   │   ├── data.py            # 标准化数据加载
-│   │   ├── prediction.py      # 预测生成
-│   │   ├── protocols.py       # 协议：采样参数 / system prompt / extractor
-│   │   ├── prompt_loaders.py  # 按数据集约定加载 tasks/<DS>/prompt.py 的自定义钩子
-│   │   ├── lang.py            # 样本语言归一化（meta.lang/language → en/zh）
-│   │   ├── voting.py          # del_tom 多数投票
-│   │   ├── judge.py           # 判分分派（MCQ / grouped 规则 + open 委托）
-│   │   ├── open_judge.py      # 开放题判分模式（f1 / llm_simple / rubric）
-│   │   ├── prompts.py / storage.py / paths.py / metrics.py / task_metrics.py / types.py
-│   ├── llm/                   # OpenAI 兼容客户端（ContentClient / StructureClient）
-│   ├── dataloader/            # parquet 数据加载
-│   └── visualization/         # 数据集无关出图
-├── tasks/<数据集>/            # 各数据集入口：config.yaml / run.py / metrics.py（可选 prompt.py 复刻原论文 prompt）
-├── datasets/                  # 标准化后的测试数据集（parquet）
-├── report/                    # 报告生成（generate_dataset_tables / summary / html_report）
-├── results/                   # 评测结果
-├── figures/                   # 可视化输出
-├── tables/                    # 生成的表格 / 报告
-├── docs/                      # 详细文档
-└── logs/                      # 日志
+│   ├── evaluation/           # Prediction, judging, protocols, metrics, storage
+│   ├── llm/                  # Text, structured-output, and agent clients
+│   ├── dataloader/           # Normalized Parquet loading
+│   └── visualization/        # Plots from metric outputs
+├── tasks/<dataset>/          # Dataset configuration, prompts, runner, metrics
+├── feedback/                 # Diagnosis, synthesis, and deduplication
+├── filter/                   # Evaluation, labels, repair, and finalization
+├── agents/                   # Agent runtime and submission template
+├── report/                   # Tables and HTML reports
+├── docs/                     # Detailed documentation
+├── tests/                    # Regression tests
+└── requirements.txt
 ```
 
----
+Datasets, model outputs, reports, and logs are generated or supplied locally and excluded from version control.
 
-## 新增数据集 / 模型
+## Adding datasets and models
 
-- **新增数据集**：归一化数据 → 建 `tasks/<数据集>/{config.yaml, run.py, metrics.py}` → 加进 `experiment_config.yaml` 的 `datasets`。开放题数据集再在 `config.yaml` 配 `open_judge`。详见 [docs/add_new_dataset.md](docs/add_new_dataset.md)。
-- **新增模型**：改 `experiment_config.yaml` 的 `llm` 段即可，无需改代码。详见 [docs/add_new_model.md](docs/add_new_model.md)。
+To add a dataset, normalize its data, create `tasks/<dataset>/{config.yaml,run.py,metrics.py}`, add optional prompt hooks, and register it in the experiment's dataset list. Open-ended datasets also select an `open_judge` mode. See [the dataset integration guide](docs/add_new_dataset.md).
 
----
+To evaluate a new OpenAI-compatible model, change the `llm` connection settings and `model_name`. See [the model integration guide](docs/add_new_model.md).
 
-## 常见问题
+## Troubleshooting
 
-**Q：运行时报 "Connection refused"？**
-检查本地 vLLM 是否在跑：`curl http://0.0.0.0:8000/v1/models`。
+- **Connection refused:** verify that the server is running and that `api_url` points to its OpenAI-compatible API root.
+- **Rate limits:** lower `max_workers`. Check your provider's token budget and thinking-mode constraints.
+- **Thinking behavior:** the evaluation protocol controls it; reasoning is stored in `pred.reasoning` when available.
+- **Structured output unsupported:** `StructureClient` falls back from native parsing to prompt-guided JSON extraction.
+- **Unset model environment variables:** export the variables referenced by your YAML before running. Feedback and Filter reject unresolved model credential placeholders before making requests.
+- **No data or predictions found:** verify dataset names and input roots. Feedback model names must match directories under `results/<dataset>/`.
 
-**Q：云端 API 报 429 限流 / 思考模式报错？**
-调小 `max_workers`（如 3）；dashscope qwen3 thinking 开启时只支持流式，judge 这类非流式调用要设 `enable_thinking: false`，且 `max_tokens` 不超过 8192。
+## Documentation
 
-**Q：思考（thinking）模式怎么控制？**
-由协议统一控制：`direct` 关闭（裸答），`direct_think` / `cot` / `del_tom` 开启；思考过程存在 `prediction.jsonl` 的 `pred.reasoning`。详见 [docs/protocols.md](docs/protocols.md)。
-
-**Q：模型不支持结构化输出怎么办？**
-`StructureClient` 自动降级：先试原生 `parse` 模式，失败则改用「Prompt 注入 JSON 格式 + 正则提取」的 `create` 模式，无需手动干预。
-
-**Q：随机抽样（`max_samples > 0`）每次结果一样吗？**
-一样，内部使用固定随机种子，相同 `max_samples` 抽到的样本完全一致。
-
----
-
-## 文档索引
-
-| 文档 | 内容 |
+| Guide | Content |
 |---|---|
-| [docs/protocols.md](docs/protocols.md) | 四个评测协议的采样参数、system prompt、extractor、投票、shuffle |
-| [docs/visualization.md](docs/visualization.md) | 可视化模块用法与自动出图行为 |
-| [docs/add_new_dataset.md](docs/add_new_dataset.md) | 如何新增数据集（含开放题 `open_judge` 配置） |
-| [docs/add_new_model.md](docs/add_new_model.md) | 如何接入新模型、查看结果、生成报告 |
-| [docs/generate_tables.md](docs/generate_tables.md) / [docs/generate_summary.md](docs/generate_summary.md) | 报告表格生成 |
+| [Datasets](docs/datasets.md) | The 19 supported datasets, sources, transformations, and judging |
+| [Protocols](docs/protocols.md) | Sampling, prompts, extraction, shuffling, and voting |
+| [Visualization](docs/visualization.md) | Plots and model comparisons |
+| [Add a dataset](docs/add_new_dataset.md) | Schema, prompt hooks, and judging |
+| [Add a model](docs/add_new_model.md) | Model connections and result inspection |
+| [Agent evaluation](docs/agent_eval.md) | Runtime, request contract, and template |
+| [Feedback](feedback/README.md) | Failure diagnosis and synthesis |
+| [Filter](filter/README.md) | Difficulty, answerability, shortcuts, and repair |
+| [Reports](report/README.md) | Tables, summaries, and bad-case analysis |
+| [Metric tables](docs/tasks/README.md) | Dataset-specific metric definitions |
+
+Released under the [Apache License 2.0](LICENSE).
