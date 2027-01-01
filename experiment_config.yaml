@@ -2,10 +2,11 @@ llm:
   model_name: <your-model-name>        
   api_key: <your-api-key>              
   api_url: <your-api-base-url>   
+  # reasoning_effort: xhigh  # 可选，仅传给被测模型。需端点支持，默认不发送。
   max_workers: 16  # 降低并发，避免服务器过载
 
 # 评测协议:采样参数(temperature/max_tokens/enable_thinking/top_p)、system prompt、extractor、
-# repeats(= 协议的 n_samples)全部由协议驱动,llm 段只保留连接相关参数。
+# repeats(= 协议的 n_samples)全部由协议驱动,llm.reasoning_effort 由用户单独指定。
 # 可选值:direct | direct_think | cot | del_tom
 protocol: cot
 
