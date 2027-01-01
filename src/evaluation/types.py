@@ -39,4 +39,5 @@ class PredictionRecord(TypedDict):
     pred: Dict[str, Any]
     # 协议评测下记录所用协议与 extractor；旧 jsonl 缺失这两字段时按 None/"legacy" 兼容读取。
     protocol: Optional[str]
+    # option_aware reads the displayed option map when grading new SoMBench choices.
     extractor: str

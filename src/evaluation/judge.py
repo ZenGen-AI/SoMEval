@@ -5,7 +5,7 @@ import re
 from typing import Any, Dict, List
 
 from .lang import get_sample_lang
-from .prompts import extract_final_answer, extract_prediction_from_text
+from .prompts import extract_final_answer, extract_record_choice
 from .storage import pred_content
 
 _BOXED_RE = r"\\box(?:ed)?\s*\{([^{}]*)\}"
@@ -77,11 +77,8 @@ def rule_judge_mcq(record: Dict[str, Any]) -> Dict[str, Any]:
     if model_output in (None, ""):
         return {"is_correct": False, "error_reason": "content_none", "extracted": None}
 
-    # extractor 跟随记录里 stamp 的协议（direct/cot/legacy），单独跑 stage=metric 也能正确分派。
-    extractor = record.get("extractor", "legacy")
-    extracted = extract_prediction_from_text(record["prompt_type"], str(model_output), extractor)
+    extracted = extract_record_choice(record, str(model_output))
     if extracted is None:
-        # 严格模式：没有 \boxed{} 或 boxed 内无字母，直接判错并标记提取失败。
         return {"is_correct": False, "error_reason": "extraction_failed", "extracted": None}
 
     correct_letters: List[str] = record.get("correct_letters") or []

@@ -223,11 +223,9 @@ def run_metric_stage(
                     judge_input = judge_prompt(example)
                     logger.info(f"Judge prompt: {judge_input[:400]}...")
             else:
-                from .prompts import extract_prediction_from_text
+                from .prompts import extract_record_choice
                 content = (example.get("pred") or {}).get("content") or ""
-                extracted = extract_prediction_from_text(
-                    example["prompt_type"], str(content), example.get("extractor", "legacy")
-                )
+                extracted = extract_record_choice(example, str(content))
                 logger.info(f"Rule-based grading: extracted={extracted} vs correct={example['correct_letters']}")
 
         per_sample_results = judge_repeat(repeat_records, open_ctx=open_ctx)
