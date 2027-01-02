@@ -41,3 +41,5 @@ class PredictionRecord(TypedDict):
     protocol: Optional[str]
     # option_aware reads the displayed option map when grading new SoMBench choices.
     extractor: str
+    # 版本化评分/抽取契约：新预测写入 2，历史缺失时默认按 1 兼容重判。
+    scoring_version: int

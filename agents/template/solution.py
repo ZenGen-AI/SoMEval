@@ -88,6 +88,20 @@ def _answer_segment(text: str) -> str:
     return matches[-1].group(1).strip() if matches else text.strip()
 
 
+def _extract_valid_letters(text: str, valid_set: set[str]) -> List[str]:
+    """抽取独立字母 token(避免从 'Option B' 误抓 'O' 或从 'The answer is B' 误抓 'A')。"""
+    upper_tokens = [
+        ch for ch in re.findall(r"(?<![A-Za-z])([A-Z])(?![A-Za-z])", text)
+        if ch in valid_set
+    ]
+    if upper_tokens:
+        return upper_tokens
+    return [
+        ch.upper() for ch in re.findall(r"(?<![A-Za-z])([A-Za-z])(?![A-Za-z])", text)
+        if ch.upper() in valid_set
+    ]
+
+
 def _to_prediction(raw: str, sample: Dict[str, Any]) -> Prediction:
     """把模型自由文本收敛成契约要求的严格格式(约束到 options 的合法字母)。
 
@@ -102,23 +116,33 @@ def _to_prediction(raw: str, sample: Dict[str, Any]) -> Prediction:
     if prompt_type == "mcq_grouped":
         # 逐子问抽一个字母(约束到各自 options),顺序对应 sub_questions,长度=子问数。
         picked: List[str] = []
-        # 按逗号切分 ANSWER 段,和子问一一对应;不足则从整段兜底。
-        parts = [p.strip() for p in segment.split(",")]
+        # 支持逗号/分号/空格分隔的 ANSWER 段,和子问一一对应;不足则从整段兜底。
+        parts = [p for p in re.split(r"[,;\s]+", segment) if p]
         for i, sub in enumerate(sample.get("sub_questions") or []):
             valid = list((sub.get("options") or {}).keys())
             valid_set = set(valid)
-            token = parts[i].upper() if i < len(parts) else segment.upper()
-            letter = next((c for c in token if c in valid_set), None)
+            letter = None
+            if i < len(parts):
+                part_letters = _extract_valid_letters(parts[i], valid_set)
+                if part_letters:
+                    letter = part_letters[0]
             if letter is None:
-                letter = next((c for c in segment.upper() if c in valid_set), None)
+                seg_letters = _extract_valid_letters(segment, valid_set)
+                if i < len(seg_letters):
+                    letter = seg_letters[i]
+                elif seg_letters:
+                    letter = seg_letters[0]
             picked.append(letter or (valid[0] if valid else "A"))
-        return picked
+        if picked:
+            return picked
+        fallback_letters = [ch.upper() for ch in re.findall(r"(?<![A-Za-z])([A-Za-z])(?![A-Za-z])", segment)]
+        return fallback_letters or ["A"]
 
     valid = list((sample.get("options") or {}).keys())
     valid_set = set(valid)
-    picked = []
-    for ch in segment.upper():
-        if ch in valid_set and ch not in picked:
+    picked: List[str] = []
+    for ch in _extract_valid_letters(segment, valid_set):
+        if ch not in picked:
             picked.append(ch)
 
     if prompt_type == "mcq_single":
@@ -137,14 +161,13 @@ def predict(sample: Dict[str, Any], model: Dict[str, Any]) -> Prediction:
       1. 用传入的 `model` 凭证访问模型(勿写死);
       2. 返回值严格符合题型格式(见本文件顶部)。
     """
-    client = OpenAI(api_key=model["api_key"], base_url=model["api_url"], timeout=600.0)
-
-    completion = client.chat.completions.create(
-        model=model["model_name"],
-        messages=[{"role": "user", "content": _build_prompt(sample)}],
-        temperature=0.0,
-        max_tokens=2048,
-        extra_body={"enable_thinking": False},
-    )
+    with OpenAI(api_key=model["api_key"], base_url=model["api_url"], timeout=600.0) as client:
+        completion = client.chat.completions.create(
+            model=model["model_name"],
+            messages=[{"role": "user", "content": _build_prompt(sample)}],
+            temperature=0.0,
+            max_tokens=2048,
+            extra_body={"enable_thinking": False},
+        )
     raw = completion.choices[0].message.content or ""
     return _to_prediction(raw, sample)

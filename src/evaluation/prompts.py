@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import random
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -9,11 +10,28 @@ from src.llm.client import LLMResponse
 
 from .choice_extraction import extract_choices
 from .lang import get_sample_lang
-from .protocols import extract_cot, extract_direct
+from .protocols import (
+    LEGACY_SCORING_VERSION,
+    extract_cot,
+    extract_direct,
+    find_all_boxed,
+    record_scoring_version,
+    strip_think_blocks,
+)
 from .types import AnswerBlock, PromptType, StandardizedSample
+
+logger = logging.getLogger(__name__)
 
 
 OPTION_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+OPEN_QA_BODY_TEMPLATE = """You are answering a question about a story.
+
+Story:
+{story}
+
+Question:
+{question}"""
 
 OPEN_QA_TEMPLATE = """You are answering a question about a story.
 
@@ -41,6 +59,14 @@ Options:
 
 # 中文样本使用中文指令模板（参考 ToMBench 官方中文 prompt 风格）；
 # 选项字母 A-Z 与 \boxed{} 输出协议保持不变，保证下游规则判分逻辑通用。
+OPEN_QA_BODY_TEMPLATE_ZH = """请根据下面的故事回答问题。
+
+故事：
+{story}
+
+问题：
+{question}"""
+
 OPEN_QA_TEMPLATE_ZH = """请根据下面的故事回答问题。
 
 故事：
@@ -73,28 +99,71 @@ ANSWER_INSTRUCTIONS = {
 }
 
 
+def normalize_answer_block(
+    answer: AnswerBlock,
+    *,
+    dataset_name: str = "",
+    sample_id: str = "",
+    strict_mcq_conflict: bool = False,
+) -> AnswerBlock:
+    """对正确/错误答案去重并剔除正误交集；当原题含干扰项但剔除交集后失去所有干扰项时可显式报错。"""
+    raw_correct = list(answer.get("correct_answers") or [])
+    raw_wrong = list(answer.get("wrong_answers") or [])
+    correct_answers = list(dict.fromkeys(raw_correct))
+    correct_set = set(correct_answers)
+    wrong_answers: List[str] = []
+    for text in dict.fromkeys(raw_wrong):
+        if text in correct_set:
+            logger.warning(
+                "Sample %s (%s) has identical text in correct_answers and wrong_answers; dropping duplicate distractor.",
+                sample_id,
+                dataset_name,
+            )
+            continue
+        wrong_answers.append(text)
+    if strict_mcq_conflict and raw_wrong and not wrong_answers and len(correct_answers) == 1:
+        raise ValueError(
+            f"Sample {sample_id!r} ({dataset_name}) had conflicting wrong_answers identical to "
+            "correct_answers; no distractors remain for MCQ construction."
+        )
+    return {"correct_answers": correct_answers, "wrong_answers": wrong_answers}
+
+
 def build_option_bundle(
     dataset_name: str,
     sample_id: str,
     answer: AnswerBlock,
     repeat: int,
     shuffle: bool = True,
+    *,
+    force_mcq: bool = False,
 ) -> Tuple[Optional[Dict[str, str]], List[str], List[str], int]:
-    # 只有“无干扰项且唯一正确答案”才是开放题，不生成选项映射；
+    # 只有“无干扰项且唯一正确答案”才是开放题（除非任务显式要求 force_mcq）；
     # 无 wrong 但多正确（如 5选5）仍按 MCQ 用正确项构造选项，避免被误判为开放题。
-    correct_answers = list(answer["correct_answers"])
-    wrong_answers = list(answer["wrong_answers"])
-    if not wrong_answers and len(correct_answers) == 1:
+    cleaned = normalize_answer_block(
+        answer,
+        dataset_name=dataset_name,
+        sample_id=sample_id,
+        strict_mcq_conflict=True,
+    )
+    correct_answers = cleaned["correct_answers"]
+    wrong_answers = cleaned["wrong_answers"]
+    if not force_mcq and not wrong_answers and len(correct_answers) == 1:
         return None, [], [], 0
 
     option_rows = [{"text": text, "is_correct": True} for text in correct_answers] + [
         {"text": text, "is_correct": False} for text in wrong_answers
     ]
+    if force_mcq and len(option_rows) < 2:
+        raise ValueError(
+            f"Sample {sample_id!r} ({dataset_name}) has fewer than 2 distinct options after conflict cleanup "
+            f"(force_mcq=True, remaining={len(option_rows)})."
+        )
     if len(option_rows) > len(OPTION_LETTERS):
         raise ValueError(f"Too many options for sample {sample_id}: {len(option_rows)}")
 
     # shuffle 必须可复现，所以只依赖 dataset/sample/repeat 生成确定性种子。
-    # del_tom 等投票协议关闭 shuffle，保证同一 sample 各 repeat 选项顺序一致，按字母投票才有意义。
+    # del_tom 传入固定 repeat=0，使同一 sample 各 repeat 共享一致的确定性洗牌顺序。
     seed_source = f"{dataset_name}|{sample_id}|{repeat}"
     seed = int(hashlib.sha256(seed_source.encode("utf-8")).hexdigest()[:16], 16)
     if shuffle:
@@ -109,11 +178,12 @@ def build_option_bundle(
 
 
 def prompt_type(answer: AnswerBlock) -> PromptType:
-    # 开放题严格定义:无干扰项且正确答案恰好 1 个。
+    # 开放题严格定义:去重规范化后无干扰项且正确答案恰好 1 个。
     # 防止“无 wrong 但多正确”(如 5选5)被误判为开放题——这类按多选题处理。
-    if not answer["wrong_answers"] and len(answer["correct_answers"]) == 1:
+    cleaned = normalize_answer_block(answer)
+    if not cleaned["wrong_answers"] and len(cleaned["correct_answers"]) == 1:
         return "open"
-    if len(answer["correct_answers"]) > 1:
+    if len(cleaned["correct_answers"]) > 1:
         return "mcq_multi"
     return "mcq_single"
 
@@ -164,11 +234,15 @@ def build_prompt(
     option_map: Optional[Dict[str, str]],
     include_instruction: bool = True,
 ) -> str:
-    current_prompt_type = prompt_type(sample["answer"])
+    override = (sample.get("meta") or {}).get("prompt_type_override")
+    current_prompt_type = override or prompt_type(sample["answer"])
     # 指令语言跟随样本语言（meta.lang / meta.language），结构协议不变。
     lang = get_sample_lang(sample.get("meta"))
-    if current_prompt_type == "open":
-        template = OPEN_QA_TEMPLATE_ZH if lang == "zh" else OPEN_QA_TEMPLATE
+    if current_prompt_type == "open" or not option_map:
+        if include_instruction:
+            template = OPEN_QA_TEMPLATE_ZH if lang == "zh" else OPEN_QA_TEMPLATE
+        else:
+            template = OPEN_QA_BODY_TEMPLATE_ZH if lang == "zh" else OPEN_QA_BODY_TEMPLATE
         return template.format(story=sample["story"], question=sample["question"])
 
     # 在 prompt 中显式展示“字母 -> 文本”的当轮映射，方便 prediction 和 judge 对齐。
@@ -184,77 +258,158 @@ def build_prompt(
     ).rstrip()
 
 
-def extract_boxed(text: str) -> Optional[str]:
-    # 兼容 \boxed{...} 和 \box{...}；取最后一个匹配（最终答案通常在推理末尾）。
+def extract_boxed(text: str, *, scoring_version: int = LEGACY_SCORING_VERSION) -> Optional[str]:
+    if scoring_version >= 2:
+        matches = find_all_boxed(text, strip_think=True)
+        return matches[-1] if matches else None
+    # v1 历史兼容：仅匹配非嵌套 \boxed{...} / \box{...}。
     matches = re.findall(r"\\box(?:ed)?\s*\{([^{}]*)\}", text)
     if not matches:
         return None
     return matches[-1]
 
 
-def extract_final_answer(content: Optional[str]) -> str:
+def extract_final_answer(
+    content: Optional[str],
+    *,
+    scoring_version: int = LEGACY_SCORING_VERSION,
+) -> str:
     """判分用：取模型的最终答案文本。
 
     open 题的答题指令要求把最终答案放进 `\\boxed{}`，reasoning 协议（cot 等）下整段推理
     也在输出里。优先抽最后一个 `\\boxed{}` 拿到干净的最终答案；抽不到再回退全文
-    （direct 直答、或未套 `\\boxed{}` 的输出），保持“提取失败不影响判分”的历史保证。
-    仅供只关心最终答案的判分模式（f1 / llm_simple）使用；rubric 要评估完整思考过程，不走这里。
+    （direct 直答、或未套 `\\boxed{}` 的输出）。v2 支持嵌套 LaTeX（如 \\boxed{\\text{Paris}}）
+    并先剥离 <think> 块。
     """
     if not content:
         return ""
-    boxed = extract_boxed(str(content))
-    return boxed if boxed is not None else str(content)
+    raw = str(content)
+    if scoring_version >= 2:
+        raw = strip_think_blocks(raw).strip()
+    boxed = extract_boxed(raw, scoring_version=scoring_version)
+    return boxed if boxed is not None else raw
 
 
 def extract_prediction_value(
     current_prompt_type: PromptType,
     response: Optional[LLMResponse],
     extractor: str = "legacy",
+    *,
+    scoring_version: int = LEGACY_SCORING_VERSION,
+    options: Optional[Dict[str, str]] = None,
 ) -> Any:
     if response is None or response.content is None:
         return None
-    return extract_prediction_from_text(current_prompt_type, str(response.content), extractor)
+    if scoring_version >= 2 and getattr(response, "finish_reason", None) == "length":
+        return None
+    return extract_prediction_from_text(
+        current_prompt_type,
+        str(response.content),
+        extractor,
+        scoring_version=scoring_version,
+        options=options,
+    )
 
 
-def extract_record_choice(record: Dict[str, Any], content: str, default: str = "legacy") -> Any:
-    """Keep per-repeat grading, voting and diagnostic output on the same policy."""
+def extract_record_choice(
+    record: Dict[str, Any],
+    content: str,
+    default: str = "legacy",
+    *,
+    scoring_version: Optional[int] = None,
+) -> Any:
+    """Keep per-repeat grading, voting and diagnostic output on the same policy.
+
+    - extractor=="option_aware" (SoMBench 协议评测) 或 v2 下的 SoMBench legacy(Q1/Q2/Q3) 走
+      choice_extraction.extract_choices（并按 ver=1|2 版本冻结历史行为）；
+    - 其余 18 个任务的 MCQ 走 extract_prediction_from_text（支持句中/非末行 \\boxed{\\text{A}}，
+      v2 同时校验选项范围并支持嵌套 LaTeX）。
+    """
     extractor = record.get("extractor", default)
-    if extractor == "option_aware":
+    ver = record_scoring_version(record, scoring_version)
+    if extractor == "agent":
+        return _normalize_agent_letters(record["prompt_type"], content)
+    options = record.get("options") or {}
+    qtype = (record.get("meta") or {}).get("qtype")
+    is_sombench_legacy = record.get("dataset") == "SoMBench" and qtype in ("Q1", "Q2", "Q3")
+    if extractor == "option_aware" or (ver >= 2 and is_sombench_legacy and options):
         return extract_choices(
             content,
-            record.get("options") or {},
+            options,
             multiple=record["prompt_type"] == "mcq_multi",
-            allow_text=(record.get("meta") or {}).get("qtype") == "Q3",
+            allow_text=qtype == "Q3",
             prefer_first=record.get("protocol") == "direct",
+            scoring_version=ver,
         )
-    return extract_prediction_from_text(record["prompt_type"], content, extractor)
+    return extract_prediction_from_text(
+        record["prompt_type"],
+        content,
+        extractor,
+        scoring_version=ver,
+        options=options if ver >= 2 else None,
+    )
 
 
 def extract_prediction_from_text(
     current_prompt_type: PromptType,
     content: str,
     extractor: str = "legacy",
+    *,
+    scoring_version: int = LEGACY_SCORING_VERSION,
+    options: Optional[Dict[str, str]] = None,
 ) -> Any:
     # judge 阶段直接拿 prediction.jsonl 里的 content 文本做提取，不依赖 LLMResponse 对象。
-    text = content.strip()
+    text = (strip_think_blocks(content) if scoring_version >= 2 else content).strip()
     if current_prompt_type == "open":
         return text
 
     # agent 后端已按契约直接返回选项字母(不含 \boxed{})：mcq_single 是单个字母，
-    # mcq_multi 是逗号分隔字母(如 "A,C")。这里只做归一化(大写、去重、拆分)，不再找 \boxed{}。
+    # mcq_multi/grouped 是逗号分隔字母(如 "A,C")。这里只做归一化，不再找 \boxed{}。
     if extractor == "agent":
         return _normalize_agent_letters(current_prompt_type, text)
 
     # 协议感知的 boxed 提取：direct 取第一个 \boxed{}，cot 取最后一个，legacy 沿用历史的“最后一个”。
-    # 三者均无 boxed 时返回 None（MCQ 严格模式：视为提取失败）。
+    # v2 下优先抽取显式 \boxed{}（支持嵌套 LaTeX）；若无盒，仅当整段输出（去 <think> 后）本身
+    # 就是纯粹的合法选项字母（如思考模型在 content 只输出 "D" / "**E**" / "A, C"）时做保守回退，
+    # 绝不从正文段落中抓取随机字母。
     if extractor == "direct":
-        boxed = extract_direct(text)
+        boxed = extract_direct(text, scoring_version=scoring_version)
     elif extractor == "cot":
-        boxed = extract_cot(text)
+        boxed = extract_cot(text, scoring_version=scoring_version)
     else:
-        boxed = extract_boxed(text)
+        boxed = extract_boxed(text, scoring_version=scoring_version)
+
+    is_bare_fallback = False
     if boxed is None:
-        return None
+        if scoring_version < 2 or not text or "\n" in text:
+            return None
+        bare = re.sub(r"^(?:[\s*$\x60]|\\[(\[])+", "", text).strip()
+        bare = re.sub(r"(?:[\s*$\x60]|\\[)\]])+$", "", bare).strip()
+        if not bare:
+            return None
+        boxed = bare
+        is_bare_fallback = True
+
+    if scoring_version >= 2:
+        cleaned = boxed.replace(r"\&", "&")
+        cleaned = re.sub(r"\\(?:,|;|quad\b|qquad\b)", " ", cleaned).strip()
+        cleaned = re.sub(r"^\(\s*([^()]+?)\s*\)$", r"\1", cleaned).strip()
+        cleaned = re.sub(r"[.。]+$", "", cleaned).strip()
+        if not is_bare_fallback:
+            cleaned = re.sub(r"\s+\band\b\s+", ", ", cleaned, flags=re.I)
+        if not cleaned or re.search(r"[A-Za-z][a-z]|[a-z][A-Za-z]", cleaned):
+            return None
+        # 无盒裸答禁止连续双字母（如 "BAD" / "NO" / "OK"），与 SoMBench option_aware 对齐
+        if is_bare_fallback and re.search(r"[A-Za-z]{2}", cleaned):
+            return None
+        if not re.fullmatch(r"[A-Za-z](?:[A-Za-z]|\s*(?:[,、;和及与&/]|以及)\s*[A-Za-z]|\s+[A-Za-z])*", cleaned):
+            return None
+        raw_letters = [ch.upper() for ch in re.findall(r"[A-Za-z]", cleaned)]
+        if options and not set(raw_letters).issubset(options):
+            return None
+        if current_prompt_type == "mcq_multi":
+            return sorted(set(raw_letters)) or None
+        return raw_letters[0] if len(raw_letters) == 1 else None
 
     if current_prompt_type == "mcq_multi":
         # 从 boxed 内容提取字母列表并去重，天然兼容 "A,C" / "A, C" / "AC" 等写法。
@@ -275,9 +430,14 @@ def _normalize_agent_letters(current_prompt_type: PromptType, text: str) -> Any:
     """把 agent 返回的选项字母归一化成判分所需形态。
 
     - mcq_multi:抽取所有字母、去重、返回列表(兼容 "A,C" / "A, C" / "AC" / ["A","C"] 序列化后的文本)。
-    - mcq_single / mcq_grouped:返回首个字母(大写)。
+    - mcq_grouped:按顺序抽取全部字母（保留重复，如 ["A", "A"]）。
+    - mcq_single:返回首个字母(大写)。
     无任何字母时返回 None → 落进现有 extraction_failed 判错，不 crash。
     """
+    if current_prompt_type == "mcq_grouped":
+        letters = [token.upper() for token in re.findall(r"[A-Za-z]", text)]
+        return letters or None
+
     if current_prompt_type == "mcq_multi":
         letters: List[str] = []
         seen = set()

@@ -12,7 +12,15 @@ from .prompt_loaders import (
     load_task_system_prompt_builder,
 )
 from .prompts import build_option_bundle, build_prompt, prompt_type
-from .protocols import AGENT_EXTRACTOR, extractor_name_for, shuffle_for, system_prompt_for
+from .protocols import (
+    AGENT_EXTRACTOR,
+    DEFAULT_SCORING_VERSION,
+    extractor_name_for,
+    normalize_scoring_version,
+    shuffle_for,
+    shuffle_repeat_for,
+    system_prompt_for,
+)
 from .storage import serialize_llm_response
 from .types import PredictionRecord, StandardizedSample
 
@@ -24,7 +32,12 @@ def predict_records(
     repeats: int,
     protocol: Optional[str] = None,
     agent_mode: bool = False,
+    *,
+    scoring_version: int = DEFAULT_SCORING_VERSION,
 ) -> List[PredictionRecord]:
+    if int(repeats) < 1:
+        raise ValueError(f"repeats must be >= 1, got {repeats!r}")
+    resolved_scoring_version = normalize_scoring_version(scoring_version) or DEFAULT_SCORING_VERSION
     records: List[PredictionRecord] = []
     # 协议评测下：选项是否 shuffle、答题指令是否进 user prompt、用哪个 extractor 全部由协议决定。
     # agent 模式:extractor 固定为 "agent"(直通归一化);shuffle 沿用默认(True);
@@ -40,6 +53,14 @@ def predict_records(
     prepare = load_task_prepare_samples(dataset_name)
     if prepare is not None:
         samples = prepare(samples)
+
+    seen_sample_ids = set()
+    for sample in samples:
+        sid = str(sample["sample_id"])
+        if sid in seen_sample_ids:
+            raise ValueError(f"Duplicate sample_id detected in {dataset_name}: {sid!r}")
+        seen_sample_ids.add(sid)
+
     custom_builder = load_task_prompt_builder(dataset_name)
     builder = custom_builder or build_prompt
     # per-dataset 官方 system prompt(缺省回退通用 system_prompt_for)。
@@ -54,70 +75,115 @@ def predict_records(
         grouped_indices: Dict[str, List[int]] = defaultdict(list)
         # agent 模式:与 grouped_prompts 一一对应的结构化样本(发给 agent 的 /predict body)。
         grouped_agent_payloads: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        shuffle_repeat = shuffle_repeat_for(protocol, repeat)
 
         for sample_index, sample in enumerate(samples):
             # grouped 多问样本由 prepare_samples 预先打包好选项(meta.sub_questions)，
-            # 这里不再走 build_option_bundle；其余题型照旧按 answer 生成选项映射。
+            # 这里按当轮 shuffle_repeat 刷新子问选项顺序；其余题型照旧按 answer 生成选项映射。
             override = (sample.get("meta") or {}).get("prompt_type_override")
+            sample_for_repeat = sample
             if override == "mcq_grouped":
                 option_map, correct_letters, wrong_letters, shuffle_seed = None, [], [], 0
                 current_prompt_type = override
+                raw_subs = (sample.get("meta") or {}).get("sub_questions") or []
+                if raw_subs and any("_raw_answer" in sub for sub in raw_subs):
+                    refreshed_subs = []
+                    for sub_idx, sub in enumerate(raw_subs):
+                        if "_raw_answer" in sub:
+                            sub_opt, sub_corr, _, _ = build_option_bundle(
+                                dataset_name,
+                                f"{sample['sample_id']}|{sub_idx}",
+                                sub["_raw_answer"],
+                                shuffle_repeat,
+                                shuffle=use_shuffle,
+                                force_mcq=True,
+                            )
+                            refreshed_subs.append({
+                                "subtype": sub.get("subtype"),
+                                "question": sub["question"],
+                                "options": sub_opt or {},
+                                "correct_letters": sub_corr,
+                            })
+                        else:
+                            refreshed_subs.append(dict(sub))
+                    new_meta = dict(sample["meta"], sub_questions=refreshed_subs)
+                    sample_for_repeat = dict(sample, meta=new_meta)
+            elif override == "open":
+                option_map, correct_letters, wrong_letters, shuffle_seed = None, [], [], 0
+                current_prompt_type = "open"
             else:
                 option_map, correct_letters, wrong_letters, shuffle_seed = build_option_bundle(
                     dataset_name,
                     sample["sample_id"],
                     sample["answer"],
-                    repeat,
+                    shuffle_repeat,
                     shuffle=use_shuffle,
+                    force_mcq=(override == "mcq_multi"),
                 )
                 # A task can require set scoring even when the key contains one letter.
                 current_prompt_type = override or prompt_type(sample["answer"])
             # 设了协议 / agent 模式:答题格式指令不进 body(协议走 system prompt，agent 走结构化字段)。
-            prompt = builder(sample, option_map, include_instruction=include_instruction)
+            prompt = builder(sample_for_repeat, option_map, include_instruction=include_instruction)
             if agent_mode:
                 # 发给 agent 的结构化样本:绝不含 correct_letters/wrong_letters/answer。
-                lang = get_sample_lang(sample.get("meta"))
+                lang = get_sample_lang(sample_for_repeat.get("meta"))
                 agent_payload: Dict[str, Any] = {
-                    "sample_id": sample["sample_id"],
+                    "sample_id": sample_for_repeat["sample_id"],
                     "prompt_type": current_prompt_type,
                     "lang": lang,
-                    "story": sample["story"],
-                    "question": sample["question"],
+                    "story": sample_for_repeat["story"],
+                    "question": sample_for_repeat["question"],
                 }
-                if option_map:
+                if current_prompt_type == "mcq_grouped":
+                    subs = (sample_for_repeat.get("meta") or {}).get("sub_questions") or []
+                    agent_payload["sub_questions"] = [
+                        {"question": sub["question"], "options": dict(sub.get("options") or {})}
+                        for sub in subs
+                    ]
+                elif option_map:
                     agent_payload["options"] = option_map
                 system_prompt = ""
             elif protocol is None:
                 system_prompt = ""
             else:
-                lang = get_sample_lang(sample.get("meta"))
+                lang = get_sample_lang(sample_for_repeat.get("meta"))
                 if custom_system is not None:
-                    system_prompt = custom_system(sample, protocol, lang, current_prompt_type)
+                    system_prompt = custom_system(sample_for_repeat, protocol, lang, current_prompt_type)
                 else:
                     system_prompt = system_prompt_for(protocol, lang, current_prompt_type)
 
+            # 清理内部临时字段，不把 _raw_answer 持久化进 prediction.jsonl
+            persisted_meta = dict(sample_for_repeat["meta"])
+            if current_prompt_type == "mcq_grouped" and isinstance(persisted_meta.get("sub_questions"), list):
+                persisted_meta["sub_questions"] = [
+                    {k: v for k, v in sub.items() if not str(k).startswith("_")}
+                    for sub in persisted_meta["sub_questions"]
+                ]
+
             payload: PredictionRecord = {
-                "sample_id": sample["sample_id"],
+                "dataset": dataset_name,
+                "sample_id": sample_for_repeat["sample_id"],
                 "sample_index": sample_index,
                 "repeat": repeat,
-                "story": sample["story"],
-                "question": sample["question"],
-                "correct_answers": sample["answer"]["correct_answers"],
-                "wrong_answers": sample["answer"]["wrong_answers"],
+                "story": sample_for_repeat["story"],
+                "question": sample_for_repeat["question"],
+                "correct_answers": sample_for_repeat["answer"]["correct_answers"],
+                "wrong_answers": sample_for_repeat["answer"]["wrong_answers"],
                 "prompt_type": current_prompt_type,
                 "prompt": prompt,
                 "options": option_map,
                 "correct_letters": correct_letters,
                 "wrong_letters": wrong_letters,
                 "shuffle_seed": shuffle_seed,
-                "meta": sample["meta"],
+                "meta": persisted_meta,
                 "pred": {"content": None, "reasoning": ""},
                 "protocol": protocol,
                 "extractor": extractor,
+                "scoring_version": resolved_scoring_version,
             }
             # Persist the extraction policy so regrading older files remains reproducible.
             if (dataset_name == "SoMBench" and extractor in ("cot", "direct")
-                    and option_map and sample["meta"].get("qtype") in ("Q1", "Q2", "Q3")):
+                    and option_map and sample_for_repeat["meta"].get("qtype") in ("Q1", "Q2", "Q3")):
                 payload["extractor"] = "option_aware"
             repeat_payloads.append(payload)
             grouped_prompts[current_prompt_type].append(prompt)

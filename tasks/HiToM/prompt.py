@@ -12,9 +12,10 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
-from src.evaluation.prompts import boxed_directive
+from src.evaluation.lang import get_sample_lang
+from src.evaluation.prompts import boxed_directive, prompt_type
 from src.evaluation.protocols import reasoning_for
 from src.evaluation.types import StandardizedSample
 
@@ -41,6 +42,17 @@ Choices: {choices_inline}
 {note}"""
 
 
+def prepare_samples(samples: List[StandardizedSample]) -> List[StandardizedSample]:
+    """把 Hi-ToM 必需的 4 条说谎/信任假设附加到 story（幂等），确保 LLM 与 agent 模式看到完整题面。"""
+    out: List[StandardizedSample] = []
+    for sample in samples:
+        story = sample["story"]
+        if HITOM_NOTE not in story:
+            story = f"{story}\n\n{HITOM_NOTE}" if story else HITOM_NOTE
+        out.append({**sample, "story": story})
+    return out
+
+
 def _inline_choices(option_map: Optional[Dict[str, str]]) -> str:
     return ", ".join(f"{letter}. {text}" for letter, text in (option_map or {}).items())
 
@@ -54,12 +66,20 @@ def build_prompt(
     option_map: Optional[Dict[str, str]],
     include_instruction: bool = True,
 ) -> str:
+    story = sample["story"]
+    if HITOM_NOTE in story:
+        # 保留官方模板布局（Note 在 Choices 之后），同时避免重复追加
+        base_story = story.replace(f"\n\n{HITOM_NOTE}", "").replace(HITOM_NOTE, "").rstrip()
+    else:
+        base_story = story
     body = TEMPLATE.format(
-        story=sample["story"],
+        story=base_story,
         question=sample["question"],
         choices_inline=_inline_choices(option_map),
         note=HITOM_NOTE,
     )
     if include_instruction:
-        body += "\n\n" + boxed_directive("en", "mcq_single", reasoning=False)
+        lang = get_sample_lang(sample.get("meta"))
+        ptype = (sample.get("meta") or {}).get("prompt_type_override") or prompt_type(sample["answer"])
+        body += "\n\n" + boxed_directive(lang, ptype, reasoning=False)
     return body.rstrip()

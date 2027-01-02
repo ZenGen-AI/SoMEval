@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+from src.evaluation.protocols import record_scoring_version
 from src.evaluation.task_metrics import (
     add_dimension,
     by_meta,
@@ -39,10 +40,18 @@ def compute_metrics(records: List[Dict[str, Any]], per_sample_results: List[Dict
         ],
     )
 
-    # EU 子问题诊断：从 grouped 记录的 sub_results 聚合 emotion / cause 各自 accuracy。
+    # EU 子问题诊断：从 grouped 记录的 sub_results 聚合 emotion / cause 各自 accuracy；
+    # v2 下若某条 grouped 因 content_none / extraction_failed 缺失 sub_results，回退用 meta.sub_questions 计为失败，
+    # 防止失败样本从分母消失导致子问题准确率虚高；v1 保持 07d5950 历史统计口径。
     sub_stats: Dict[str, Dict[str, int]] = {}
-    for result in per_sample_results:
-        for sub in result.get("sub_results") or []:
+    for record, result in zip(records, per_sample_results):
+        subs = result.get("sub_results")
+        if not subs and record.get("prompt_type") == "mcq_grouped" and record_scoring_version(record) >= 2:
+            subs = [
+                {"subtype": sub.get("subtype"), "is_correct": False}
+                for sub in (meta(record).get("sub_questions") or [])
+            ]
+        for sub in subs or []:
             subtype = sub.get("subtype") or "unknown"
             bucket = sub_stats.setdefault(subtype, {"correct": 0, "total": 0})
             bucket["total"] += 1

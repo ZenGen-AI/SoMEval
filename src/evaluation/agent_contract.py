@@ -49,9 +49,9 @@ _HTTP_TO_CODE: Dict[int, str] = {
 }
 
 
-def is_retryable(code: Optional[str]) -> bool:
-    """错误码是否可重试;未知码保守地判为不可重试。"""
-    if code is None:
+def is_retryable(code: Any) -> bool:
+    """错误码是否可重试;未知码或非字符串码保守判为不可重试（避免不可哈希类型抛 TypeError）。"""
+    if not isinstance(code, str):
         return False
     entry = ERROR_CODES.get(code)
     return bool(entry and entry[1])
@@ -89,34 +89,51 @@ def backoff_seconds(attempt: int) -> float:
 #   —— 非法格式返回 None(判分层落进 content_none / format_violation)。
 # ---------------------------------------------------------------------------
 
-_LETTER_RE = re.compile(r"^[A-Z]$")
+_LETTER_RE = re.compile(r"\A[A-Z]\Z")
 
 
-def validate_prediction(prompt_type: str, prediction: Any) -> Tuple[bool, Optional[str]]:
+def validate_prediction(
+    prompt_type: str,
+    prediction: Any,
+    *,
+    options: Optional[Dict[str, Any]] = None,
+    sub_questions: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[bool, Optional[str]]:
     """严格校验:每种题型只接受唯一格式(见 docs/agent_eval.md §5)。"""
     if prompt_type == "mcq_single":
-        if isinstance(prediction, str) and _LETTER_RE.match(prediction):
-            return True, None
-        return False, "mcq_single 只接受单个大写字母,如 \"A\""
+        if not (isinstance(prediction, str) and _LETTER_RE.fullmatch(prediction)):
+            return False, "mcq_single 只接受单个大写字母,如 \"A\""
+        if options and prediction not in options:
+            return False, f"mcq_single 字母 {prediction!r} 不在合法选项 {sorted(options)} 内"
+        return True, None
 
     if prompt_type == "mcq_multi":
         if not isinstance(prediction, list):
             return False, "mcq_multi 只接受大写字母数组,如 [\"A\",\"C\"](禁止字符串 \"A,C\")"
         if not prediction:
             return False, "mcq_multi 至少含一个字母"
-        if any(not (isinstance(x, str) and _LETTER_RE.match(x)) for x in prediction):
+        if any(not (isinstance(x, str) and _LETTER_RE.fullmatch(x)) for x in prediction):
             return False, "mcq_multi 每个元素须为单个大写字母"
         if len(set(prediction)) != len(prediction):
             return False, "mcq_multi 不允许重复字母"
         if prediction != sorted(prediction):
             return False, "mcq_multi 须升序排列"
+        if options and not set(prediction).issubset(options):
+            return False, f"mcq_multi 含越界选项 {sorted(set(prediction) - set(options))}"
         return True, None
 
     if prompt_type == "mcq_grouped":
         if not isinstance(prediction, list) or not prediction:
             return False, "mcq_grouped 只接受非空大写字母数组,顺序对应各子问"
-        if any(not (isinstance(x, str) and _LETTER_RE.match(x)) for x in prediction):
+        if any(not (isinstance(x, str) and _LETTER_RE.fullmatch(x)) for x in prediction):
             return False, "mcq_grouped 每个元素须为单个大写字母"
+        if sub_questions is not None:
+            if len(prediction) != len(sub_questions):
+                return False, f"mcq_grouped 长度 {len(prediction)} 与子问数 {len(sub_questions)} 不一致"
+            for idx, (letter, sub) in enumerate(zip(prediction, sub_questions)):
+                sub_opts = sub.get("options") if isinstance(sub, dict) else None
+                if sub_opts and letter not in sub_opts:
+                    return False, f"mcq_grouped 第 {idx + 1} 问字母 {letter!r} 不在合法选项 {sorted(sub_opts)} 内"
         return True, None
 
     if prompt_type == "open":
@@ -127,7 +144,13 @@ def validate_prediction(prompt_type: str, prediction: Any) -> Tuple[bool, Option
     return False, f"未知 prompt_type: {prompt_type!r}"
 
 
-def normalize_prediction(prompt_type: str, prediction: Any) -> Optional[Any]:
+def normalize_prediction(
+    prompt_type: str,
+    prediction: Any,
+    *,
+    options: Optional[Dict[str, Any]] = None,
+    sub_questions: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Any]:
     """运行时归一:合法→判分层形态;非法→None。
 
     判分层(prompts.extract_prediction_from_text 的 agent 分支)约定:
@@ -136,7 +159,12 @@ def normalize_prediction(prompt_type: str, prediction: Any) -> Optional[Any]:
       - mcq_grouped:字母列表(顺序对应子问)
       - open      :字符串
     """
-    ok, _ = validate_prediction(prompt_type, prediction)
+    ok, _ = validate_prediction(
+        prompt_type,
+        prediction,
+        options=options,
+        sub_questions=sub_questions,
+    )
     if not ok:
         return None
     if prompt_type == "open":

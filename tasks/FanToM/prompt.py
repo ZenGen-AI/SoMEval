@@ -14,7 +14,7 @@ Target/Information 前缀属上下文(保留)；"Answer:" 结尾与 "Answer yes 
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from src.evaluation.lang import get_sample_lang
 from src.evaluation.prompts import boxed_directive, prompt_type, render_options_block
@@ -37,14 +37,39 @@ Options:
 
 
 def _extra_line(meta: Dict) -> str:
-    qtype = str(meta.get("question_type", ""))
-    fact_q = meta.get("fact_question", "")
-    fact_a = meta.get("fact_answer", "")
-    if qtype.startswith("answerability"):
+    qtype = str(meta.get("question_type") or "")
+    fact_q = str(meta.get("fact_question") or "").strip()
+    fact_a = str(meta.get("fact_answer") or "").strip()
+    if qtype.startswith("answerability") and fact_q:
         return f"Target: {fact_q}\n"
     if qtype.startswith("infoAccessibility"):
-        return f"Information: {fact_q} {fact_a}\n"
+        info = " ".join(part for part in (fact_q, fact_a) if part)
+        if info:
+            return f"Information: {info}\n"
     return ""
+
+
+def prepare_samples(samples: List[StandardizedSample]) -> List[StandardizedSample]:
+    """统一预处理 FANToM 样本（幂等）：
+    1. *_list 题型强制设为 mcq_multi，避免 1-correct 时题型/答案个数泄漏。
+    2. 优先把 short_context 与 Target:/Information: 上下文注入 story/question，
+       确保 agent 模式也能拿到完整题面，同时 build_prompt 不重复拼接。
+    """
+    out: List[StandardizedSample] = []
+    for sample in samples:
+        meta = dict(sample.get("meta") or {})
+        qtype = str(meta.get("question_type") or "")
+        if qtype.endswith("_list"):
+            meta["prompt_type_override"] = "mcq_multi"
+        story = str(meta.get("short_context") or sample["story"])
+        question = sample["question"]
+        extra = _extra_line(meta)
+        if extra:
+            if not question.startswith(extra.strip()):
+                question = f"{extra}{question}"
+            meta["_fantom_extra_in_question"] = True
+        out.append({**sample, "story": story, "question": question, "meta": meta})
+    return out
 
 
 def build_system_prompt(sample, protocol: str, lang: str, prompt_type: str) -> str:
@@ -59,13 +84,22 @@ def build_prompt(
     meta = sample.get("meta") or {}
     lang = get_sample_lang(meta)
     context = meta.get("short_context") or sample["story"]
+    extra = "" if meta.get("_fantom_extra_in_question") else _extra_line(meta)
+    question = sample["question"]
+    if meta.get("_fantom_extra_in_question"):
+        # 还原官方模板顺序：{extra}Question: {q}
+        prefix = _extra_line(meta)
+        if prefix and question.startswith(prefix):
+            extra = prefix
+            question = question[len(prefix):]
     body = TEMPLATE.format(
         header=HEADER,
         context=context,
-        extra=_extra_line(meta),
-        question=sample["question"],
+        extra=extra,
+        question=question,
         options_block=render_options_block(option_map or {}),
     )
     if include_instruction:
-        body += "\n\n" + boxed_directive(lang, prompt_type(sample["answer"]), reasoning=False)
+        ptype = meta.get("prompt_type_override") or prompt_type(sample["answer"])
+        body += "\n\n" + boxed_directive(lang, ptype, reasoning=False)
     return body.rstrip()

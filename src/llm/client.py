@@ -51,14 +51,16 @@ class LLMUsage:
 
 @dataclass
 class LLMResponse:
-    """LLM 输出响应，包含内容和推理过程。
+    """LLM 输出响应，包含内容、推理过程与可选的结束原因。
 
     Attributes:
         content: 生成的内容，可能是字符串 (文本生成) 或 Pydantic 模型 (结构化输出)
         reasoning: 推理过程/思考链内容
+        finish_reason: 服务端返回的停止原因（如 "stop" / "length"）
     """
     content: Any
     reasoning: str = ""
+    finish_reason: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -72,7 +74,7 @@ class LLMClient:
 
     提供通用功能：
     - 配置管理
-    - OpenAI 客户端延迟初始化
+    - OpenAI 客户端线程安全延迟初始化
     - 使用统计（线程安全）
     """
 
@@ -82,8 +84,8 @@ class LLMClient:
         api_key: str,
         api_url: str,
         temperature: Optional[float] = 0.6,
-        max_tokens: int = 32768,
-        top_p: float = 0.95,
+        max_tokens: Optional[int] = 32768,
+        top_p: Optional[float] = 0.95,
         top_k: Optional[int] = 20,
         presence_penalty: Optional[float] = 2,
         enable_thinking: Optional[bool] = False,
@@ -102,7 +104,7 @@ class LLMClient:
             top_p: Nucleus sampling parameter (default: 0.95)
             top_k: Top-k sampling parameter (default: 20)
             presence_penalty: Presence penalty (default: 2)
-            enable_thinking: Enable thinking mode (default: True)
+            enable_thinking: Enable thinking mode (default: False)
             max_workers: Max threads for batch operations (default: 32)
             system_prompt: System prompt to use in all messages (default: "")
         """
@@ -122,49 +124,56 @@ class LLMClient:
 
         # Generation parameters
         self.temperature = temperature
-        self.max_tokens = max_tokens
+        self.max_tokens = None if max_tokens is None else int(max_tokens)
         self.top_p = top_p
         self.top_k = top_k
         self.presence_penalty = presence_penalty
         self.enable_thinking = enable_thinking
-        self.system_prompt = system_prompt
-        self.timeout = float(timeout)
+        self.system_prompt = system_prompt or ""
+        self.timeout = 1200.0 if timeout is None else float(timeout)
 
         # Batch processing
-        self.max_workers = max_workers
+        self.max_workers = max(1, int(max_workers))
 
-        # Usage tracking (thread-safe)
+        # Usage tracking & client init lock (thread-safe)
         self.usage: LLMUsage = LLMUsage()
         self._lock = threading.Lock()
 
     @property
     def client(self):
-        """延迟初始化 OpenAI 客户端"""
+        """线程安全的延迟初始化 OpenAI 客户端"""
         if self._client is None:
-            self._client = openai.OpenAI(
-                api_key=self.api_key,
-                base_url=self.api_url,
-                timeout=self.timeout,  # 设置超时时间
-            )
+            with self._lock:
+                if self._client is None:
+                    self._client = openai.OpenAI(
+                        api_key=self.api_key,
+                        base_url=self.api_url,
+                        timeout=self.timeout,
+                    )
         return self._client
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "LLMClient":
         """从配置字典创建客户端实例"""
-        api_url = config.get("api_url") or config["base_url"]
+        api_url = config.get("api_url") or config.get("base_url")
+        if not api_url:
+            raise ValueError("LLM configuration is missing required 'api_url' (or 'base_url').")
+        raw_timeout = config.get("timeout")
+        raw_max_tokens = config.get("max_tokens", 32768)
+        raw_max_workers = config.get("max_workers")
         return cls(
             model_name=config["model_name"],
             api_key=config["api_key"],
             api_url=api_url,
             temperature=config.get("temperature", 0.6),
-            max_tokens=config.get("max_tokens", 32768),
+            max_tokens=None if raw_max_tokens is None else int(raw_max_tokens),
             top_p=config.get("top_p", 0.95),
             top_k=config.get("top_k", 20),
             presence_penalty=config.get("presence_penalty", 2),
             enable_thinking=config.get("enable_thinking", True),
-            max_workers=config.get("max_workers", 32),
-            system_prompt=config.get("system_prompt", ""),
-            timeout=float(config.get("timeout", 1200.0)),
+            max_workers=32 if raw_max_workers is None else int(raw_max_workers),
+            system_prompt=config.get("system_prompt") or "",
+            timeout=1200.0 if raw_timeout is None else float(raw_timeout),
         )
 
     MAX_TOKENS_FALLBACK_LADDER: Tuple[int, ...] = (32768, 24576, 16384, 8192)
@@ -217,12 +226,13 @@ class LLMClient:
         return messages
 
     def _record_usage(self, response, latency: float, success: bool = True) -> None:
-        """从 response.usage 抽取 token 三元组并累计到统计（线程安全）。"""
+        """从 response.usage 抽取 token 三元组并累计到统计（线程安全，容忍 nullable 字段）。"""
         prompt_tokens = completion_tokens = total_tokens = 0
-        if getattr(response, "usage", None):
-            prompt_tokens = response.usage.prompt_tokens
-            completion_tokens = response.usage.completion_tokens
-            total_tokens = response.usage.total_tokens
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            prompt_tokens = int(getattr(usage, "prompt_tokens", None) or 0)
+            completion_tokens = int(getattr(usage, "completion_tokens", None) or 0)
+            total_tokens = int(getattr(usage, "total_tokens", None) or 0)
         self._track_usage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
@@ -245,10 +255,10 @@ class LLMClient:
     ) -> None:
         """Update global usage statistics in a thread-safe manner."""
         with self._lock:
-            self.usage.total_prompt_tokens += prompt_tokens
-            self.usage.total_completion_tokens += completion_tokens
-            self.usage.total_tokens += total_tokens
-            self.usage.total_latency += latency
+            self.usage.total_prompt_tokens += int(prompt_tokens or 0)
+            self.usage.total_completion_tokens += int(completion_tokens or 0)
+            self.usage.total_tokens += int(total_tokens or 0)
+            self.usage.total_latency += float(latency or 0.0)
             self.usage.total_calls += 1
             if success:
                 self.usage.successful_calls += 1
@@ -278,14 +288,10 @@ class LLMClient:
     def _split_think_content(content: Any, reasoning: str = "") -> Tuple[Any, str]:
         """把 content 里内联的 <think> 思考内容剥离为 reasoning，其余作为真正 content。
 
-        部分模型在 enable_thinking 时不走独立的 reasoning 字段，而是把思考过程
-        以 <think>...</think> 内联在 content 里。这里统一抽出来，兼容三种形态：
+        兼容三种形态：
           - 成对 <think>...</think>
           - 仅 </think>（开头的 <think> 被 chat template 省略，常见于 Qwen 系列）
           - 仅 <think>（被 max_tokens 截断，没有闭合标签）
-
-        已有的 reasoning（模型单独返回的）保留在前，内联抽取的追加其后。
-        content 不是字符串（如结构化对象）时原样返回。
         """
         if not isinstance(content, str) or ("<think>" not in content and "</think>" not in content):
             return content, reasoning
@@ -296,11 +302,11 @@ class LLMClient:
             think_parts.append(match.group(1))
             return ""
 
-        # 1) 成对 <think>...</think>
+        # 1) 先剥离成对 <think>...</think>，避免孤立前置 </think> 遇后续成对标签时吞没中间可见正文
         text = re.sub(r"<think>(.*?)</think>", _collect, content, flags=re.DOTALL)
-        # 2) 残留单独 </think>：其前为思考，其后为正文
+        # 2) 残留单独 </think>（例如 prompt 已前置 <think>）：取最后一个 </think> 之前为思考，之后为正文
         if "</think>" in text:
-            head, _, tail = text.partition("</think>")
+            head, _, tail = text.rpartition("</think>")
             think_parts.append(head)
             text = tail
         # 3) 残留单独 <think>（未闭合/被截断）：其后全部视为思考

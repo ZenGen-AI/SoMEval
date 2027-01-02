@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .lang import get_sample_lang
-from .prompts import extract_final_answer, extract_record_choice
-from .storage import pred_content
+from .prompts import _normalize_agent_letters, extract_final_answer, extract_record_choice
+from .protocols import find_all_boxed, record_scoring_version
+from .storage import is_empty_content, pred_content
 
 _BOXED_RE = r"\\box(?:ed)?\s*\{([^{}]*)\}"
+
+
+def _empty_sub_results(subs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [{"subtype": sub.get("subtype"), "extracted": None, "is_correct": False} for sub in subs]
 
 
 def backfill_meta(result: Dict[str, Any], record: Dict[str, Any]) -> None:
@@ -23,13 +28,19 @@ def backfill_meta(result: Dict[str, Any], record: Dict[str, Any]) -> None:
     result.setdefault("prompt_type", record["prompt_type"])
 
 
-def judge_prompt(record: Dict[str, Any]) -> str:
+def judge_prompt(record: Dict[str, Any], *, scoring_version: Optional[int] = None) -> str:
     # 只有 open 题走 LLM judge，MCQ 一律走 rule_judge_mcq 规则判分。
     assert record["prompt_type"] == "open", f"judge_prompt only supports open, got {record['prompt_type']}"
 
-    # 只判模型的最终答案：open 指令要求答案放进 \boxed{}，reasoning 协议下整段推理也在输出里，
-    # 让 judge 只看 \boxed{} 内的最终答案（抽不到回退全文，避免提取失败影响正确率）。
-    model_output = extract_final_answer(pred_content(record))
+    ver = record_scoring_version(record, scoring_version)
+    raw_content = pred_content(record)
+    # agent 契约约定 open prediction 原样进入判分，不做二次 \boxed{} 提取。
+    if record.get("extractor") == "agent" and ver >= 2:
+        model_output = str(raw_content or "").strip()
+    else:
+        # 只判模型的最终答案：open 指令要求答案放进 \boxed{}，reasoning 协议下整段推理也在输出里，
+        # 让 judge 只看 \boxed{} 内的最终答案（抽不到回退全文，避免提取失败影响正确率）。
+        model_output = extract_final_answer(raw_content, scoring_version=ver)
 
     # storyless 版本：不再把 story / question 输入给 judge，
     # 只给 correct / wrong 答案 + 模型预测，要求 judge 做"参照式"对比判定。
@@ -71,13 +82,17 @@ Mark is_correct as false if the model response matches a known wrong answer, con
 Minor wording differences are acceptable."""
 
 
-def rule_judge_mcq(record: Dict[str, Any]) -> Dict[str, Any]:
+def rule_judge_mcq(record: Dict[str, Any], *, scoring_version: Optional[int] = None) -> Dict[str, Any]:
     # MCQ 规则判分：从模型原始输出中提取 \boxed{} 答案，和正确字母直接比对。
+    ver = record_scoring_version(record, scoring_version)
     model_output = pred_content(record)
-    if model_output in (None, ""):
+    # v2 先检 finish_reason=="length"：推理阶段耗尽 max_tokens 导致的空输出也明确标 truncated。
+    if ver >= 2 and (record.get("pred") or {}).get("finish_reason") == "length":
+        return {"is_correct": False, "error_reason": "truncated", "extracted": None}
+    if is_empty_content(model_output):
         return {"is_correct": False, "error_reason": "content_none", "extracted": None}
 
-    extracted = extract_record_choice(record, str(model_output))
+    extracted = extract_record_choice(record, str(model_output), scoring_version=ver)
     if extracted is None:
         return {"is_correct": False, "error_reason": "extraction_failed", "extracted": None}
 
@@ -93,37 +108,117 @@ def rule_judge_mcq(record: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def rule_judge_grouped(record: Dict[str, Any]) -> Dict[str, Any]:
+def rule_judge_grouped(record: Dict[str, Any], *, scoring_version: Optional[int] = None) -> Dict[str, Any]:
     """grouped 多问规则判分:按顺序抽取每个子问题的 \\boxed{} 字母，全部对才算整体对。
 
     子问题(题面/选项/正确字母)由 prepare_samples 预打包在 meta.sub_questions。
-    抽取取“最后 N 个 \\boxed{}”(N=子问题数)，兼容 cot 推理中途出现的中间 boxed。
-    额外回填 sub_results 便于按子问题(如 emotion/cause)做诊断聚合。
+    - agent 模式(extractor=="agent"):按顺序解析逗号分隔字母列表，并要求长度与子问数精确一致。
+    - LLM 模式:取“最后 N 个 \\boxed{}”(N=子问题数)，v2 支持嵌套 LaTeX、校验子问选项集合，
+      且任意子问抽取为 None/越界均报 extraction_failed（同时回填全量 sub_results 防止分母虚高）。
     """
+    ver = record_scoring_version(record, scoring_version)
     subs: List[Dict[str, Any]] = (record.get("meta") or {}).get("sub_questions") or []
     model_output = pred_content(record)
-    if model_output in (None, ""):
-        return {"is_correct": False, "error_reason": "content_none", "extracted": None}
+    if ver < 2:
+        # 严格冻结 07d5950 历史 v1 行为（避免空样本回填 sub_results 或新增选项校验导致重判漂移）。
+        if model_output in (None, ""):
+            return {"is_correct": False, "error_reason": "content_none", "extracted": None}
+        if not subs:
+            return {"is_correct": False, "error_reason": "no_sub_questions", "extracted": None}
+        letters_v1: List[Any] = []
+        for boxed in re.findall(_BOXED_RE, str(model_output)):
+            m = re.search(r"[A-Za-z]", boxed)
+            letters_v1.append(m.group(0).upper() if m else None)
+        if len(letters_v1) < len(subs):
+            return {"is_correct": False, "error_reason": "extraction_failed", "extracted": letters_v1}
+        final_v1 = letters_v1[-len(subs):]
+        sub_results_v1 = []
+        all_ok_v1 = True
+        for sub, letter in zip(subs, final_v1):
+            ok = letter in (sub.get("correct_letters") or [])
+            all_ok_v1 = all_ok_v1 and ok
+            sub_results_v1.append({"subtype": sub.get("subtype"), "extracted": letter, "is_correct": ok})
+        return {
+            "is_correct": all_ok_v1,
+            "error_reason": None if all_ok_v1 else "wrong_answer",
+            "extracted": final_v1,
+            "sub_results": sub_results_v1,
+        }
+
     if not subs:
         return {"is_correct": False, "error_reason": "no_sub_questions", "extracted": None}
+    if (record.get("pred") or {}).get("finish_reason") == "length":
+        return {
+            "is_correct": False,
+            "error_reason": "truncated",
+            "extracted": None,
+            "sub_results": _empty_sub_results(subs),
+        }
+    if is_empty_content(model_output):
+        return {
+            "is_correct": False,
+            "error_reason": "content_none",
+            "extracted": None,
+            "sub_results": _empty_sub_results(subs),
+        }
 
-    # 抽取全文所有 \boxed{} 内的首个字母。
-    letters: List[Any] = []
-    for boxed in re.findall(_BOXED_RE, str(model_output)):
-        m = re.search(r"[A-Za-z]", boxed)
-        letters.append(m.group(0).upper() if m else None)
+    extractor = record.get("extractor")
+    if extractor == "agent":
+        agent_letters = _normalize_agent_letters("mcq_grouped", str(model_output)) or []
+        if len(agent_letters) != len(subs):
+            return {
+                "is_correct": False,
+                "error_reason": "extraction_failed",
+                "extracted": agent_letters,
+                "sub_results": _empty_sub_results(subs),
+            }
+        final: List[Any] = agent_letters
+    else:
+        raw_boxes = find_all_boxed(str(model_output), strip_think=True)
+        letters: List[Any] = []
+        for boxed in raw_boxes:
+            cleaned = re.sub(r"^\(\s*([^()]+?)\s*\)$", r"\1", boxed.strip()).strip()
+            cleaned = re.sub(r"[.。]+$", "", cleaned).strip()
+            if re.fullmatch(r"[A-Za-z]", cleaned):
+                letters.append(cleaned.upper())
+            else:
+                letters.append(None)
 
-    if len(letters) < len(subs):
-        return {"is_correct": False, "error_reason": "extraction_failed", "extracted": letters}
+        if len(letters) < len(subs):
+            return {
+                "is_correct": False,
+                "error_reason": "extraction_failed",
+                "extracted": letters,
+                "sub_results": _empty_sub_results(subs),
+            }
+        final = letters[-len(subs):]
 
-    # 取最后 N 个作为各子问题的最终答案(顺序对应 sub_questions)。
-    final = letters[-len(subs):]
+    # 校验每个子问是否抽到合法字母（含选项范围校验）
     sub_results = []
     all_ok = True
+    any_ext_fail = False
     for sub, letter in zip(subs, final):
-        ok = letter in (sub.get("correct_letters") or [])
+        sub_options = sub.get("options")
+        valid_letter = letter is not None and (not sub_options or letter in sub_options)
+        if not valid_letter:
+            any_ext_fail = True
+            ok = False
+        else:
+            ok = letter in (sub.get("correct_letters") or [])
         all_ok = all_ok and ok
-        sub_results.append({"subtype": sub.get("subtype"), "extracted": letter, "is_correct": ok})
+        sub_results.append({
+            "subtype": sub.get("subtype"),
+            "extracted": letter if valid_letter else None,
+            "is_correct": ok,
+        })
+
+    if any_ext_fail:
+        return {
+            "is_correct": False,
+            "error_reason": "extraction_failed",
+            "extracted": final,
+            "sub_results": sub_results,
+        }
 
     return {
         "is_correct": all_ok,
@@ -138,6 +233,7 @@ def judge_repeat(
     judge_client: Any = None,
     *,
     open_ctx: Any = None,
+    scoring_version: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """对一批记录判分:MCQ 走规则提取,open 题按 open_ctx 选定的模式判分。
 
@@ -160,17 +256,17 @@ def judge_repeat(
     for index, record in enumerate(records):
         # MCQ 走规则判分，不消耗 judge API。
         if record["prompt_type"] in ("mcq_single", "mcq_multi"):
-            per_sample_results[index] = rule_judge_mcq(record)
+            per_sample_results[index] = rule_judge_mcq(record, scoring_version=scoring_version)
             continue
         # grouped 多问(如 EmoBench EU)：每子问题各对才算对，纯规则判分。
         if record["prompt_type"] == "mcq_grouped":
-            per_sample_results[index] = rule_judge_grouped(record)
+            per_sample_results[index] = rule_judge_grouped(record, scoring_version=scoring_version)
             continue
         open_records.append(record)
         open_indices.append(index)
 
     # open 题统一交给 open_judge 分派(f1 / llm_simple / rubric)。
-    for index, result in zip(open_indices, judge_open(open_records, open_ctx)):
+    for index, result in zip(open_indices, judge_open(open_records, open_ctx, scoring_version=scoring_version)):
         per_sample_results[index] = result
 
     for record, result in zip(records, per_sample_results):

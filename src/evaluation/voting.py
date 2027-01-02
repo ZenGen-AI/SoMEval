@@ -15,7 +15,8 @@ from typing import Any, Dict, List, Optional
 
 from .judge import backfill_meta, judge_repeat
 from .prompts import extract_record_choice
-from .storage import pred_content
+from .protocols import record_scoring_version
+from .storage import is_empty_content, pred_content
 
 
 def majority_vote_letter(letters: List[Optional[str]]) -> Optional[str]:
@@ -28,18 +29,63 @@ def majority_vote_letter(letters: List[Optional[str]]) -> Optional[str]:
     return sorted(letter for letter, count in counts.items() if count == top)[0]
 
 
-def _vote_single(group: List[Dict[str, Any]], rep: Dict[str, Any]) -> Dict[str, Any]:
-    letters: List[Optional[str]] = []
+def _validate_vote_group(sample_id: str, group: List[Dict[str, Any]], rep: Dict[str, Any]) -> None:
+    """校验同一 sample_id 下的多次 repeat 选项映射与 repeat 编号唯一性，防止跨洗牌误投票。"""
+    seen_repeats = set()
+    ref_options = rep.get("options")
+    ref_correct = rep.get("correct_letters")
     for record in group:
+        rep_id = int(record.get("repeat", 0))
+        if rep_id in seen_repeats:
+            raise ValueError(f"Duplicate repeat={rep_id} for sample_id={sample_id!r} in vote_collapse.")
+        seen_repeats.add(rep_id)
+        if rep["prompt_type"] in ("mcq_single", "mcq_multi"):
+            if record.get("options") != ref_options or record.get("correct_letters") != ref_correct:
+                raise ValueError(
+                    f"Inconsistent option mapping across repeats for sample_id={sample_id!r}; "
+                    f"cannot majority-vote shuffled repeats."
+                )
+
+
+def _vote_single(
+    group: List[Dict[str, Any]],
+    rep: Dict[str, Any],
+    *,
+    scoring_version: Optional[int] = None,
+) -> Dict[str, Any]:
+    letters: List[Optional[str]] = []
+    any_non_empty = False
+    any_truncated = False
+    any_non_truncated_non_empty = False
+    for record in group:
+        ver = record_scoring_version(record, scoring_version)
         content = pred_content(record)
-        if content in (None, ""):
+        if ver >= 2 and (record.get("pred") or {}).get("finish_reason") == "length":
+            any_truncated = True
             letters.append(None)
             continue
-        letters.append(extract_record_choice(record, str(content), default="cot"))
+        if is_empty_content(content):
+            letters.append(None)
+            continue
+        any_non_empty = True
+        any_non_truncated_non_empty = True
+        extracted = extract_record_choice(record, str(content), default="cot", scoring_version=ver)
+        letters.append(extracted if isinstance(extracted, str) else None)
 
     voted = majority_vote_letter(letters)
     if voted is None:
-        return {"is_correct": False, "error_reason": "extraction_failed", "extracted": None, "votes": letters}
+        if any_truncated and not any_non_truncated_non_empty:
+            reason = "truncated"
+        elif any_non_empty:
+            reason = "extraction_failed"
+        else:
+            reason = "content_none"
+        return {
+            "is_correct": False,
+            "error_reason": reason,
+            "extracted": None,
+            "votes": letters,
+        }
     correct_letters = rep.get("correct_letters") or []
     is_correct = voted in correct_letters
     return {
@@ -50,15 +96,29 @@ def _vote_single(group: List[Dict[str, Any]], rep: Dict[str, Any]) -> Dict[str, 
     }
 
 
-def _vote_multi(group: List[Dict[str, Any]], rep: Dict[str, Any]) -> Dict[str, Any]:
+def _vote_multi(
+    group: List[Dict[str, Any]],
+    rep: Dict[str, Any],
+    *,
+    scoring_version: Optional[int] = None,
+) -> Dict[str, Any]:
     n = len(group)
     counts: Counter = Counter()
     valid = 0
+    any_non_empty = False
+    any_truncated = False
+    any_non_truncated_non_empty = False
     for record in group:
+        ver = record_scoring_version(record, scoring_version)
         content = pred_content(record)
-        if content in (None, ""):
+        if ver >= 2 and (record.get("pred") or {}).get("finish_reason") == "length":
+            any_truncated = True
             continue
-        extracted = extract_record_choice(record, str(content), default="cot")
+        if is_empty_content(content):
+            continue
+        any_non_empty = True
+        any_non_truncated_non_empty = True
+        extracted = extract_record_choice(record, str(content), default="cot", scoring_version=ver)
         if not extracted:
             continue
         valid += 1
@@ -66,8 +126,18 @@ def _vote_multi(group: List[Dict[str, Any]], rep: Dict[str, Any]) -> Dict[str, A
             counts[letter] += 1
 
     if valid == 0:
-        return {"is_correct": False, "error_reason": "extraction_failed", "extracted": None}
-    # 严格多数:某字母出现在超过半数(> n/2)的 repeat 里才计入最终答案集合。
+        if any_truncated and not any_non_truncated_non_empty:
+            reason = "truncated"
+        elif any_non_empty:
+            reason = "extraction_failed"
+        else:
+            reason = "content_none"
+        return {
+            "is_correct": False,
+            "error_reason": reason,
+            "extracted": None,
+        }
+    # 严格多数（docs/protocols.md 约定：分母为总 repeat 数 n）:某字母出现在 > n/2 个 repeat 中才计入。
     voted_set = sorted(letter for letter, count in counts.items() if count > n / 2)
     correct_letters = rep.get("correct_letters") or []
     is_correct = set(voted_set) == set(correct_letters)
@@ -78,7 +148,12 @@ def _vote_multi(group: List[Dict[str, Any]], rep: Dict[str, Any]) -> Dict[str, A
     }
 
 
-def vote_collapse(records: List[Dict[str, Any]], open_ctx: Any = None):
+def vote_collapse(
+    records: List[Dict[str, Any]],
+    open_ctx: Any = None,
+    *,
+    scoring_version: Optional[int] = None,
+):
     """把同一 sample 的多次 repeat 折叠成每样本一条 (代表 record, 判分结果)。
 
     open_ctx:OpenJudgeContext，open 题的退化判分按其模式分派(f1/llm_simple/rubric)。
@@ -96,12 +171,13 @@ def vote_collapse(records: List[Dict[str, Any]], open_ctx: Any = None):
     for sample_id, group in groups.items():
         # 代表样本取 repeat 最小的一条，保证 meta / 分组键稳定可复现。
         rep = min(group, key=lambda record: int(record["repeat"]))
+        _validate_vote_group(sample_id, group, rep)
         ptype = rep["prompt_type"]
         voted_records.append(rep)
         if ptype == "mcq_single":
-            voted_results.append(_vote_single(group, rep))
+            voted_results.append(_vote_single(group, rep, scoring_version=scoring_version))
         elif ptype == "mcq_multi":
-            voted_results.append(_vote_multi(group, rep))
+            voted_results.append(_vote_multi(group, rep, scoring_version=scoring_version))
         else:
             # open → 退化为对代表样本做一次 LLM judge；
             # mcq_grouped(多问) → 不做逐字母投票，交给 judge_repeat 的 rule_judge_grouped
@@ -111,7 +187,7 @@ def vote_collapse(records: List[Dict[str, Any]], open_ctx: Any = None):
             open_reps.append(rep)
 
     if open_reps:
-        open_results = judge_repeat(open_reps, open_ctx=open_ctx)
+        open_results = judge_repeat(open_reps, open_ctx=open_ctx, scoring_version=scoring_version)
         for position, result in zip(open_positions, open_results):
             voted_results[position] = result
 

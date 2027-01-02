@@ -12,6 +12,7 @@ dimensions，顶层不再留散落的特殊键。
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Tuple
 
 from src.evaluation.task_metrics import (
@@ -30,7 +31,7 @@ def _ids(record: Dict[str, Any]) -> Tuple[str, str, str]:
     sample_id = str(record_meta.get("id") or record.get("sample_id") or "")
     event_id = "unknown"
     doc_id = "unknown"
-    style = first_value(record_meta.get("fiction_type"))
+    style = first_value(record_meta.get("style") or record_meta.get("fiction_type"))
 
     if "_style_" in sample_id:
         event_id = sample_id.split("_style_")[0] or "unknown"
@@ -70,7 +71,11 @@ def compute_metrics(records: List[Dict[str, Any]], per_sample_results: List[Dict
         update_group(by_style, style, result["is_correct"])
 
         blind_value = meta(record).get("blind_grade_avg")
-        if isinstance(blind_value, (int, float)):
+        if (
+            isinstance(blind_value, (int, float))
+            and not isinstance(blind_value, bool)
+            and math.isfinite(float(blind_value))
+        ):
             blind_values.append(float(blind_value))
 
     # grading：informed（模型 ACC）vs blind（盲评均分），差值即 informed-vs-blind gap。

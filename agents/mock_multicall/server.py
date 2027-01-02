@@ -14,7 +14,7 @@ import json
 import os
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from openai import OpenAI
 
@@ -30,6 +30,13 @@ def _model_client(model: Optional[Dict[str, Any]]) -> "OpenAI":
 def _render(sample: dict) -> str:
     """把结构化样本排成纯文本。选项字母由评测框架给定,必须原样使用。"""
     lines = [sample.get("story", ""), "", sample.get("question", "")]
+    if sample.get("prompt_type") == "mcq_grouped":
+        for i, sub in enumerate(sample.get("sub_questions") or [], start=1):
+            lines.append("")
+            lines.append(f"[Q{i}] {sub.get('question', '')}")
+            for letter, text in (sub.get("options") or {}).items():
+                lines.append(f"{letter}. {text}")
+        return "\n".join(lines)
     options = sample.get("options")
     if options:
         lines.append("")
@@ -39,25 +46,81 @@ def _render(sample: dict) -> str:
     return "\n".join(lines)
 
 
-def _postprocess(prediction: str, prompt_type: str) -> str:
-    """把模型自由文本收敛成契约要求的形态(mcq 抽字母;open 原样)。"""
+def _extract_valid_letters(text: str, valid_set: set[str]) -> List[str]:
+    upper_tokens = [
+        ch for ch in re.findall(r"(?<![A-Za-z])([A-Z])(?![A-Za-z])", text)
+        if not valid_set or ch in valid_set
+    ]
+    if upper_tokens:
+        return upper_tokens
+    return [
+        ch.upper() for ch in re.findall(r"(?<![A-Za-z])([A-Za-z])(?![A-Za-z])", text)
+        if not valid_set or ch.upper() in valid_set
+    ]
+
+
+def _postprocess(
+    prediction: str,
+    prompt_type: str,
+    options: Optional[Dict[str, str]] = None,
+    sub_questions: Optional[List[Dict[str, Any]]] = None,
+) -> Any:
+    """把模型自由文本收敛成契约要求的严格形态(单选 str / 多选与 grouped list[str] / open 非空 str)。"""
     text = (prediction or "").strip()
-    if prompt_type in ("mcq_single", "mcq_grouped"):
-        m = re.search(r"[A-Za-z]", text)
-        return m.group(0).upper() if m else ""
+    if prompt_type == "open":
+        return text or "(no answer)"
+
+    if prompt_type == "mcq_grouped":
+        parts = [p for p in re.split(r"[,;\s]+", text) if p]
+        picked_grouped: List[str] = []
+        for i, sub in enumerate(sub_questions or []):
+            valid = list((sub.get("options") or {}).keys())
+            valid_set = set(valid)
+            letter = None
+            if i < len(parts):
+                part_letters = _extract_valid_letters(parts[i], valid_set)
+                if part_letters:
+                    letter = part_letters[0]
+            if letter is None:
+                seg_letters = _extract_valid_letters(text, valid_set)
+                if i < len(seg_letters):
+                    letter = seg_letters[i]
+                elif seg_letters:
+                    letter = seg_letters[0]
+            picked_grouped.append(letter or (valid[0] if valid else "A"))
+        if picked_grouped:
+            return picked_grouped
+        fallback = _extract_valid_letters(text, set())
+        return fallback or ["A"]
+
+    valid = list((options or {}).keys())
+    valid_set = set(valid)
+    letters: List[str] = []
+    seen = set()
+    for token in _extract_valid_letters(text, valid_set):
+        if token not in seen:
+            seen.add(token)
+            letters.append(token)
+
+    if prompt_type == "mcq_single":
+        return letters[0] if letters else (valid[0] if valid else "A")
+
     if prompt_type == "mcq_multi":
-        letters = []
-        seen = set()
-        for token in re.findall(r"[A-Za-z]", text):
-            up = token.upper()
-            if up not in seen:
-                seen.add(up)
-                letters.append(up)
-        return ",".join(letters)
-    return text
+        if not letters:
+            letters = [valid[0]] if valid else ["A"]
+        return sorted(set(letters))
+
+    return text or "(no answer)"
 
 
-def predict(sample: dict) -> str:
+def _error_response(sample_id: Any, code: str, retryable: bool, message: str = "") -> Dict[str, Any]:
+    err: Dict[str, Any] = {"code": code, "retryable": retryable}
+    if message:
+        err["message"] = message[:200]
+    return {"sample_id": sample_id, "error": err}
+
+
+def predict(sample: dict) -> Any:
     """两步智能体:第 1 次调模型做分析,第 2 次带着分析定最终答案。
 
     这里每样本调 2 次模型,用于验证代理的 model_calls 累加(应为样本数 × 2)。
@@ -65,46 +128,48 @@ def predict(sample: dict) -> str:
     body = _render(sample)
     ptype = sample.get("prompt_type", "open")
     model = sample.get("model") or {}
-    client = _model_client(model)
     model_name = model.get("model_name", "")
 
-    # 第 1 次:让模型先分析角色心理状态(不下结论)。
-    analysis = client.chat.completions.create(
-        model=model_name,
-        messages=[
-            {"role": "user", "content": f"{body}\n\nBriefly analyze the characters' mental states. Do NOT give the final answer yet."},
-        ],
-        temperature=0.0,
-        max_tokens=512,
-    ).choices[0].message.content or ""
+    with _model_client(model) as client:
+        # 第 1 次:让模型先分析角色心理状态(不下结论)。
+        analysis = client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "user", "content": f"{body}\n\nBriefly analyze the characters' mental states. Do NOT give the final answer yet."},
+            ],
+            temperature=0.0,
+            max_tokens=512,
+            extra_body={"enable_thinking": False},
+        ).choices[0].message.content or ""
 
-    # 第 2 次:带着分析给最终答案。
-    if ptype == "mcq_single":
-        directive = "Now answer with only the letter of the single best option."
-    elif ptype == "mcq_multi":
-        directive = "Now answer with every correct option letter, comma-separated (e.g. A,C)."
-    elif ptype == "mcq_grouped":
-        directive = "Now for each question in order, answer with its option letter."
-    else:
-        directive = "Now answer the question directly."
+        # 第 2 次:带着分析给最终答案。
+        if ptype == "mcq_single":
+            directive = "Now answer with only the letter of the single best option."
+        elif ptype == "mcq_multi":
+            directive = "Now answer with every correct option letter, comma-separated (e.g. A,C)."
+        elif ptype == "mcq_grouped":
+            directive = "Now for each question in order, answer with its option letter, comma-separated (e.g. A,B)."
+        else:
+            directive = "Now answer the question directly."
 
-    final = client.chat.completions.create(
-        model=model_name,
-        messages=[
-            {"role": "user", "content": body},
-            {"role": "assistant", "content": analysis},
-            {"role": "user", "content": directive},
-        ],
-        temperature=0.0,
-        max_tokens=2048,
-    ).choices[0].message.content or ""
+        final = client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "user", "content": body},
+                {"role": "assistant", "content": analysis},
+                {"role": "user", "content": directive},
+            ],
+            temperature=0.0,
+            max_tokens=2048,
+            extra_body={"enable_thinking": False},
+        ).choices[0].message.content or ""
 
-    return _postprocess(final, ptype)
+    return _postprocess(final, ptype, sample.get("options"), sample.get("sub_questions"))
 
 
 class Handler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, obj: dict) -> None:
-        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        payload = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -115,23 +180,32 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self._send_json(200, {"status": "ok"})
         else:
-            self._send_json(404, {"error": "not found"})
+            self._send_json(404, _error_response(None, "INVALID_REQUEST", False, "not found"))
 
     def do_POST(self):  # noqa: N802
         if self.path != "/predict":
-            self._send_json(404, {"error": "not found"})
+            self._send_json(404, _error_response(None, "INVALID_REQUEST", False, "not found"))
             return
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0:
+                raise ValueError("negative Content-Length")
+        except ValueError:
+            self._send_json(400, _error_response(None, "INVALID_REQUEST", False, "bad Content-Length"))
+            return
         try:
             sample = json.loads(self.rfile.read(length).decode("utf-8"))
         except Exception:  # noqa: BLE001
-            self._send_json(400, {"error": "bad json"})
+            self._send_json(400, _error_response(None, "INVALID_REQUEST", False, "bad json"))
+            return
+        if not isinstance(sample, dict) or not isinstance(sample.get("model"), (dict, type(None))):
+            self._send_json(400, _error_response(None, "INVALID_REQUEST", False, "body must be a JSON object"))
             return
         sample_id = sample.get("sample_id")
         try:
             prediction = predict(sample)
-        except Exception as error:  # noqa: BLE001 —— agent 内部错误,回空预测让评测判错即可
-            self._send_json(200, {"sample_id": sample_id, "prediction": None, "error": str(error)})
+        except Exception as error:  # noqa: BLE001 —— 调模型失败:MODEL_ERROR(可重试)
+            self._send_json(502, _error_response(sample_id, "MODEL_ERROR", True, str(error)))
             return
         self._send_json(200, {"sample_id": sample_id, "prediction": prediction})
 

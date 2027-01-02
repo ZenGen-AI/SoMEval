@@ -15,7 +15,7 @@ from .llm_utils import build_extra_body
 
 # 日志已由基类 client.py 在模块导入时统一 basicConfig，这里不再重复配置。
 
-_UNRESOLVED_ENV_RE = re.compile(r"\$\{[^}]+\}")
+_UNRESOLVED_ENV_RE = re.compile(r"\$\{[^}]+\}|\$[A-Za-z_]\w*")
 
 
 def _validate_reasoning_effort(
@@ -53,8 +53,8 @@ class ContentClient(LLMClient):
         api_key: str,
         api_url: str,
         temperature: Optional[float] = 0.6,
-        max_tokens: int = 32768,
-        top_p: float = 0.95,
+        max_tokens: Optional[int] = 32768,
+        top_p: Optional[float] = 0.95,
         top_k: Optional[int] = 20,
         presence_penalty: Optional[float] = 2,
         enable_thinking: Optional[bool] = False,
@@ -104,7 +104,7 @@ class ContentClient(LLMClient):
                 （协议评测下按样本传不同的 system prompt）。
 
         Returns:
-            LLMResponse with generated content and reasoning
+            LLMResponse with generated content, reasoning, and finish_reason
         """
         extra_body = build_extra_body(self.top_k, self.enable_thinking)
 
@@ -115,13 +115,15 @@ class ContentClient(LLMClient):
         # 构建消息列表，如果配置了 system_prompt 则添加到开头
         messages = self._build_messages(prompt, system_prompt)
 
-        request_kwargs = {
+        request_kwargs: Dict[str, Any] = {
             "model": self.model,
-            "max_tokens": self.max_tokens,
-            "top_p": self.top_p,
             "messages": messages,
             "timeout": self.timeout,
         }
+        if self.max_tokens is not None:
+            request_kwargs["max_tokens"] = self.max_tokens
+        if self.top_p is not None:
+            request_kwargs["top_p"] = self.top_p
         if self.temperature is not None:
             request_kwargs["temperature"] = self.temperature
         if self.presence_penalty is not None:
@@ -130,6 +132,8 @@ class ContentClient(LLMClient):
             request_kwargs["extra_body"] = extra_body
 
         attempt = 0
+        last_finish_reason: Optional[str] = None
+        last_reasoning: str = ""
         while attempt < max_retry:
             try:
                 start = time.time()
@@ -137,15 +141,31 @@ class ContentClient(LLMClient):
                 response = self.client.chat.completions.create(**request_kwargs)
 
                 latency = time.time() - start
-                message = response.choices[0].message
+                choice = response.choices[0]
+                message = choice.message
+                finish_reason = getattr(choice, "finish_reason", None)
                 text = message.content or ""
                 reasoning = self._extract_reasoning(message)
-                # thinking 模式下，把内联在 content 里的 <think> 思考剥离为 reasoning
-                if self.enable_thinking:
+                # thinking 未显式关闭时，剥离内联 <think> 思考为 reasoning（与 StructureClient 对齐）
+                if self.enable_thinking is not False:
                     text, reasoning = self._split_think_content(text, reasoning)
-                if text:
+                last_finish_reason = finish_reason
+                last_reasoning = reasoning
+                if text.strip():
                     self._record_usage(response, latency, success=True)
-                    return LLMResponse(content=text, reasoning=reasoning)
+                    return LLMResponse(
+                        content=text,
+                        reasoning=reasoning,
+                        finish_reason=finish_reason,
+                    )
+                if finish_reason == "length":
+                    # 推理耗尽 max_tokens 导致的空正文：保留 finish_reason="length" 直接返回，避免无意义重试
+                    self._record_usage(response, latency, success=True)
+                    return LLMResponse(
+                        content=None,
+                        reasoning=reasoning,
+                        finish_reason=finish_reason,
+                    )
                 attempt += 1
                 logging.warning(f"[ContentClient] generate attempt {attempt}/{max_retry} returned empty content")
 
@@ -164,7 +184,7 @@ class ContentClient(LLMClient):
 
         logging.error(f"[ContentClient] generate all {max_retry} attempts exhausted, returning None.")
         self._track_usage(success=False)
-        return LLMResponse(content=None, reasoning="")
+        return LLMResponse(content=None, reasoning=last_reasoning, finish_reason=last_finish_reason)
 
     def batch_generate(
         self,

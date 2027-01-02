@@ -44,19 +44,87 @@ def build_system_prompt(sample, protocol: str, lang: str, prompt_type: str) -> s
 # ----- EU grouped 样本合并(同前) -----
 
 
-def prepare_samples(samples: List[StandardizedSample]) -> List[StandardizedSample]:
-    """同 paired_group_id 的 EU 两问合并成一条 mcq_grouped 样本；EA 单问原样保留。"""
-    groups: "OrderedDict[str, List[StandardizedSample]]" = OrderedDict()
-    for sample in samples:
-        meta = sample.get("meta") or {}
-        key = meta.get("paired_group_id") or sample["sample_id"]
-        groups.setdefault(key, []).append(sample)
+def _is_valid_pair_id(value: Any) -> bool:
+    return value is not None and str(value).strip() != ""
 
-    out: List[StandardizedSample] = []
-    for key, members in groups.items():
-        if len(members) < 2:
-            out.append(members[0])
+
+def _is_eu_sample(meta: Dict[str, Any]) -> bool:
+    subset = str(meta.get("subset") or "").strip()
+    subtype = str(meta.get("question_subtype") or "").strip()
+    if subset:
+        return subset in ("emotional_understanding", "EU")
+    return subtype in ("emotion", "cause")
+
+
+def prepare_samples(samples: List[StandardizedSample]) -> List[StandardizedSample]:
+    """同 paired_group_id（且同故事/同语言/EU 子集且含 emotion+cause 组成）合并成 mcq_grouped；幂等。"""
+    groups: "OrderedDict[tuple, List[StandardizedSample]]" = OrderedDict()
+    out_passthrough: Dict[int, StandardizedSample] = {}
+
+    for idx, sample in enumerate(samples):
+        meta = sample.get("meta") or {}
+        if meta.get("prompt_type_override") == "mcq_grouped":
+            out_passthrough[idx] = sample
             continue
+        pair_id = meta.get("paired_group_id")
+        if _is_valid_pair_id(pair_id) and _is_eu_sample(meta):
+            lang = get_sample_lang(meta)
+            group_key = ("eu", str(pair_id), sample["story"], lang)
+        else:
+            group_key = ("single", idx, sample["sample_id"])
+        groups.setdefault(group_key, []).append(sample)
+
+    # 统计同一 paired_group_id 下出现多少个不同 EU 分组（如中英文共享同 pair_id）以生成唯一 sample_id；
+    # 同时预先保留所有非合并样本（EA/未成对 EU/passthrough）的 sample_id，防止先出现的 EU 分组与后出现的单题撞 ID。
+    pair_id_group_counts: Dict[str, int] = {}
+    used_sample_ids: set = {str(s["sample_id"]) for s in out_passthrough.values()}
+    for gkey, members in groups.items():
+        subtypes = {str((m.get("meta") or {}).get("question_subtype") or "") for m in members}
+        if gkey[0] == "eu" and len(members) == 2 and subtypes == {"emotion", "cause"}:
+            pair_id_group_counts[gkey[1]] = pair_id_group_counts.get(gkey[1], 0) + 1
+        else:
+            for member in members:
+                if member.get("sample_id") is not None:
+                    used_sample_ids.add(str(member["sample_id"]))
+
+    # 保持原始出现顺序输出
+    out: List[StandardizedSample] = []
+    emitted_groups: set = set()
+    for idx, sample in enumerate(samples):
+        if idx in out_passthrough:
+            out.append(out_passthrough[idx])
+            continue
+        meta = sample.get("meta") or {}
+        pair_id = meta.get("paired_group_id")
+        if _is_valid_pair_id(pair_id) and _is_eu_sample(meta):
+            lang = get_sample_lang(meta)
+            group_key = ("eu", str(pair_id), sample["story"], lang)
+        else:
+            group_key = ("single", idx, sample["sample_id"])
+        if group_key in emitted_groups:
+            continue
+        emitted_groups.add(group_key)
+        members = groups[group_key]
+        subtypes = {str((m.get("meta") or {}).get("question_subtype") or "") for m in members}
+        if group_key[0] != "eu" or len(members) != 2 or subtypes != {"emotion", "cause"}:
+            for member in members:
+                out.append(member)
+                used_sample_ids.add(str(member["sample_id"]))
+            continue
+
+        base_pair_id = group_key[1]
+        group_lang = group_key[3]
+        if pair_id_group_counts.get(base_pair_id, 0) > 1:
+            candidate_id = f"{base_pair_id}__{group_lang}"
+        else:
+            candidate_id = base_pair_id
+        key = candidate_id
+        suffix = 2
+        while key in used_sample_ids:
+            key = f"{candidate_id}__{suffix}"
+            suffix += 1
+        used_sample_ids.add(key)
+
         members = sorted(
             members,
             key=lambda s: 0 if (s.get("meta") or {}).get("question_subtype") == "emotion" else 1,
@@ -64,7 +132,7 @@ def prepare_samples(samples: List[StandardizedSample]) -> List[StandardizedSampl
         sub_questions: List[Dict[str, Any]] = []
         for index, member in enumerate(members):
             option_map, correct_letters, _wrong, _seed = build_option_bundle(
-                "EmoBench", f"{key}|{index}", member["answer"], 0, shuffle=True
+                "EmoBench", f"{key}|{index}", member["answer"], 0, shuffle=True, force_mcq=True
             )
             sub_questions.append(
                 {
@@ -72,6 +140,7 @@ def prepare_samples(samples: List[StandardizedSample]) -> List[StandardizedSampl
                     "subtype": (member.get("meta") or {}).get("question_subtype"),
                     "options": option_map or {},
                     "correct_letters": correct_letters,
+                    "_raw_answer": member["answer"],
                 }
             )
         merged_meta = dict(members[0].get("meta") or {})

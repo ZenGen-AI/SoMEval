@@ -21,11 +21,19 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from .types import PromptType
 
 PROTOCOLS = ("direct", "direct_think", "cot", "del_tom")
+
+# 评分/抽取契约版本：
+# - 1 (legacy): 历史 prediction.jsonl（缺失 scoring_version 时默认按 1 兼容重判）
+# - 2 (current): 嵌套 LaTeX 平衡括号抽取、全 MCQ 选项感知防乱猜、finish_reason=length 截断拦截、
+#                中英文 F1 归一化修复、Agent open 原样直通、del_tom 按样本确定性洗牌
+SCORING_VERSIONS = (1, 2)
+LEGACY_SCORING_VERSION = 1
+DEFAULT_SCORING_VERSION = 2
 
 # predictor(区别于采样协议 protocol):agent 走黑盒 HTTP 后端,由参赛方内部决定怎么调 model,
 # 我们不设采样参数、不注入 system prompt、不做投票。答案提取用专门的 "agent" extractor(直通归一化)。
@@ -40,8 +48,122 @@ _SAMPLING: Dict[str, Dict[str, Any]] = {
     "del_tom": dict(temperature=0.6, top_p=0.95, max_tokens=32768, n_samples=8, enable_thinking=True),
 }
 
-# 复用与 prompts.extract_boxed 相同的正则(此处独立定义以避免与 prompts.py 循环导入)。
+# 复用与 prompts.extract_boxed 相同的正则(用于 scoring_version=1 历史兼容)。
 _BOXED_RE = r"\\box(?:ed)?\s*\{([^{}]*)\}"
+_BOXED_CMD_RE = re.compile(r"\\(?:boxed|box|bbox)\s*\{|<\s*boxed\s*>", re.I)
+_LATEX_WRAP_RE = re.compile(
+    r"\\(?:text|mathrm|mathbf|mathsf|textbf|boldsymbol|bm|textit|mathit|textnormal|operatorname|rm|bf)\s*\{([^{}]*)\}"
+)
+
+
+def normalize_scoring_version(version: Optional[int]) -> Optional[int]:
+    if version is None:
+        return None
+    if isinstance(version, bool):
+        raise ValueError(f"Unknown scoring_version: {version!r}; expected one of {SCORING_VERSIONS}")
+    if isinstance(version, int):
+        ver = version
+    elif isinstance(version, str) and version.strip().isdigit():
+        ver = int(version.strip())
+    else:
+        raise ValueError(f"Unknown scoring_version: {version!r}; expected one of {SCORING_VERSIONS}")
+    if ver not in SCORING_VERSIONS:
+        raise ValueError(f"Unknown scoring_version: {version!r}; expected one of {SCORING_VERSIONS}")
+    return ver
+
+
+def record_scoring_version(
+    record: Optional[Dict[str, Any]],
+    override: Optional[int] = None,
+) -> int:
+    """解析单条记录生效的评分版本：显式 override > 记录内 scoring_version > 历史默认 1。"""
+    if override is not None:
+        return normalize_scoring_version(override)  # type: ignore[return-value]
+    if isinstance(record, dict) and record.get("scoring_version") is not None:
+        return normalize_scoring_version(record["scoring_version"])  # type: ignore[return-value]
+    return LEGACY_SCORING_VERSION
+
+
+def strip_think_blocks(text: str) -> str:
+    """剥离内联 <think>...</think> 或残余孤立 </think> 前的思考草稿。"""
+    if not text:
+        return ""
+    # 成对 <think>...</think>
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    # 孤立 </think>（例如 prompt 已前置 <think>）：取最后一个 </think> 之后的正文
+    if "</think>" in cleaned:
+        _, _, cleaned = cleaned.rpartition("</think>")
+    # 未闭合的 <think>（截断在思考段内）：丢弃思考段
+    if "<think>" in cleaned:
+        cleaned, _, _ = cleaned.partition("<think>")
+    return cleaned
+
+
+def unwrap_latex_wrappers(text: str) -> str:
+    """展开常见 LaTeX 样式命令与多余外层花括号（支持多层嵌套）。"""
+    out = text
+    for _ in range(6):
+        out, n1 = _LATEX_WRAP_RE.subn(r"\1", out)
+        # 剥离如 {{A}} 的多余外层花括号
+        stripped = out.strip()
+        n2 = 0
+        if len(stripped) >= 2 and stripped[0] == "{" and stripped[-1] == "}":
+            depth = 0
+            balanced_outer = True
+            for idx, ch in enumerate(stripped):
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0 and idx < len(stripped) - 1:
+                        balanced_outer = False
+                        break
+            if balanced_outer and depth == 0:
+                out = stripped[1:-1]
+                n2 = 1
+        if n1 == 0 and n2 == 0:
+            break
+    return out
+
+
+def find_all_boxed(text: str, *, strip_think: bool = True) -> List[str]:
+    """平衡大括号扫描全部 \\boxed{...} / \\box{...} / \\bbox{...} / <boxed>...</boxed> 内容。"""
+    src = strip_think_blocks(text) if strip_think else (text or "")
+    results: List[str] = []
+    pos = 0
+    n = len(src)
+    while pos < n:
+        match = _BOXED_CMD_RE.search(src, pos)
+        if not match:
+            break
+        token = match.group(0)
+        if token.startswith("<"):
+            close = re.search(r"<\s*/\s*boxed\s*>", src[match.end() :], re.I)
+            if not close:
+                pos = match.end()
+                continue
+            inner = src[match.end() : match.end() + close.start()]
+            results.append(unwrap_latex_wrappers(inner).strip())
+            pos = match.end() + close.end()
+            continue
+
+        # 平衡大括号：match.end() 紧跟在左花括号之后
+        depth = 1
+        idx = match.end()
+        while idx < n and depth > 0:
+            ch = src[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            idx += 1
+        if depth == 0:
+            inner = src[match.end() : idx - 1]
+            results.append(unwrap_latex_wrappers(inner).strip())
+            pos = idx
+        else:
+            pos = match.end()
+    return results
 
 
 def _check(protocol: str) -> None:
@@ -74,8 +196,16 @@ def repeats_for(protocol: Optional[str], config_repeats: int) -> int:
 
 
 def shuffle_for(protocol: Optional[str]) -> bool:
-    """del_tom 不 shuffle(8 次选项顺序一致,按字母投票才有意义);其余 shuffle。"""
-    return protocol != "del_tom"
+    """所有协议均洗牌选项，避免正确答案固定在选项前缀 A/A,B。
+
+    del_tom 仍需 8 次 repeat 选项顺序一致，由 shuffle_repeat_for("del_tom", repeat) 固定种子实现。
+    """
+    return True
+
+
+def shuffle_repeat_for(protocol: Optional[str], repeat: int) -> int:
+    """返回参与选项洗牌种子的 repeat 编号：del_tom 固定为 0 以保证 8 次投票映射一致。"""
+    return 0 if protocol == "del_tom" else repeat
 
 
 def is_voting_protocol(protocol: Optional[str]) -> bool:
@@ -201,8 +331,11 @@ def system_prompt_for(protocol: str, lang: str, ptype: PromptType) -> str:
     return _SYSTEM_PROMPTS[(style, lang, ptype)]
 
 
-def extract_direct(text: str) -> Optional[str]:
-    """direct 协议:取第一个 \\boxed{} 内容;没有则取全文第一个字母。"""
+def extract_direct(text: str, *, scoring_version: int = LEGACY_SCORING_VERSION) -> Optional[str]:
+    """direct 协议:取第一个 \\boxed{} 内容;v1 历史兼容时无盒取首字母,v2 严格要求显式 \\boxed{}。"""
+    if scoring_version >= 2:
+        matches = find_all_boxed(text, strip_think=True)
+        return matches[0] if matches else None
     matches = re.findall(_BOXED_RE, text)
     if matches:
         return matches[0]
@@ -210,8 +343,11 @@ def extract_direct(text: str) -> Optional[str]:
     return m.group(0) if m else None
 
 
-def extract_cot(text: str) -> Optional[str]:
-    """cot 协议:取最后一个 \\boxed{} 内容;没有则取末 200 字符内最后一个字母。"""
+def extract_cot(text: str, *, scoring_version: int = LEGACY_SCORING_VERSION) -> Optional[str]:
+    """cot 协议:取最后一个 \\boxed{} 内容;v1 历史兼容时无盒取末 200 字符末字母,v2 严格要求显式 \\boxed{}。"""
+    if scoring_version >= 2:
+        matches = find_all_boxed(text, strip_think=True)
+        return matches[-1] if matches else None
     matches = re.findall(_BOXED_RE, text)
     if matches:
         return matches[-1]
@@ -221,10 +357,19 @@ def extract_cot(text: str) -> Optional[str]:
 
 __all__ = [
     "PROTOCOLS",
+    "SCORING_VERSIONS",
+    "LEGACY_SCORING_VERSION",
+    "DEFAULT_SCORING_VERSION",
+    "normalize_scoring_version",
+    "record_scoring_version",
+    "strip_think_blocks",
+    "unwrap_latex_wrappers",
+    "find_all_boxed",
     "sampling_params_for_v4",
     "llm_overrides_for",
     "repeats_for",
     "shuffle_for",
+    "shuffle_repeat_for",
     "is_voting_protocol",
     "reasoning_for",
     "extractor_name_for",

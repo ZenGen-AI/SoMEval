@@ -153,6 +153,15 @@ def all_per_sample(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     return payload.get("per_sample_results") or []
 
 
+def _is_score_dimension(path_name: str, values: List[float]) -> bool:
+    """判断维度数值是否是非 0-1 的均分区间（如 SoMBench q4_score 0-10 分）。"""
+    finite = [v for v in values if isinstance(v, (int, float)) and math.isfinite(v)]
+    if any(v > 1.0 + 1e-9 for v in finite):
+        return True
+    leaf = path_name.rsplit("/", 1)[-1]
+    return leaf == "q4_score" or leaf.endswith("_score")
+
+
 # --------------------------------------------------------------------------- #
 # 单数据集绘图                                                                   #
 # --------------------------------------------------------------------------- #
@@ -171,13 +180,22 @@ def plot_group_accuracy(
     bars = ax.bar(range(len(labels)), values, color="#4C8BF5")
     ax.set_xticks(range(len(labels)))
     ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
-    ax.set_ylim(0, 1.05)
-    ax.set_ylabel("Accuracy")
+    is_score = _is_score_dimension(group_name, values)
+    max_val = max((v for v in values if math.isfinite(v)), default=0.0)
+    if is_score:
+        ylim_top = max(10.5, max_val * 1.15) if max_val > 0 else 10.5
+        ax.set_ylim(0, ylim_top)
+        ax.set_ylabel("Score")
+        text_offset = ylim_top * 0.015
+    else:
+        ax.set_ylim(0, 1.05)
+        ax.set_ylabel("Accuracy")
+        text_offset = 0.01
     ax.set_title(title or group_name)
     for i, bar in enumerate(bars):
         n = (counts or {}).get(labels[i]) if counts else None
         tag = f"{values[i]:.2f}" + (f"\nn={n}" if n is not None else "")
-        ax.text(bar.get_x() + bar.get_width() / 2, values[i] + 0.01, tag,
+        ax.text(bar.get_x() + bar.get_width() / 2, values[i] + text_offset, tag,
                 ha="center", va="bottom", fontsize=7)
     fig.tight_layout()
     fig.savefig(out_path, dpi=150)
@@ -199,7 +217,8 @@ def plot_score_group(
     bars = ax.bar(range(len(labels)), values, color="#7E57C2")
     ax.set_xticks(range(len(labels)))
     ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
-    ax.set_ylim(0, max(values) * 1.18 if values else 1)
+    max_val = max((v for v in values if math.isfinite(v)), default=0.0)
+    ax.set_ylim(0, max_val * 1.18 if max_val > 0 else 1.0)
     ax.set_ylabel("Mean score")
     title = group_name + (f"  (overall={overall:.2f})" if overall is not None else "")
     ax.set_title(title)
@@ -216,31 +235,41 @@ def plot_heatmap(group_name: str, rates: Dict[str, float], out_path: Path) -> No
     rows: List[str] = sorted({str(k).split("|", 1)[0] for k in rates})
     cols: List[str] = sorted({str(k).split("|", 1)[1] for k in rates})
     matrix = [[rates.get(f"{r}|{c}") for c in cols] for r in rows]
+    flat_vals = [float(v) for row in matrix for v in row if v is not None]
+    is_score = _is_score_dimension(group_name, flat_vals)
+    vmax = max(10.0, max(flat_vals, default=10.0)) if is_score else 1.0
+    cbar_label = "Score" if is_score else "Accuracy"
 
-    fig, ax = plt.subplots(figsize=(max(6, len(cols) * 1.2 + 2), max(4, len(rows) * 0.4 + 2)))
+    fig_w = min(max(6, len(cols) * 1.2 + 2), 36)
+    fig_h = min(max(4, len(rows) * 0.4 + 2), 24)
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h))
     if _HAS_SNS:
         sns.heatmap(
             [[(v if v is not None else float("nan")) for v in row] for row in matrix],
             xticklabels=cols, yticklabels=rows, annot=True, fmt=".2f",
-            cmap="RdYlGn", vmin=0, vmax=1, cbar_kws={"label": "Accuracy"}, ax=ax,
+            cmap="RdYlGn", vmin=0, vmax=vmax, cbar_kws={"label": cbar_label}, ax=ax,
         )
     else:
         data = [[(v if v is not None else float("nan")) for v in row] for row in matrix]
-        im = ax.imshow(data, cmap="RdYlGn", vmin=0, vmax=1, aspect="auto")
+        im = ax.imshow(data, cmap="RdYlGn", vmin=0, vmax=vmax, aspect="auto")
         ax.set_xticks(range(len(cols))); ax.set_xticklabels(cols, rotation=45, ha="right")
         ax.set_yticks(range(len(rows))); ax.set_yticklabels(rows)
         for i in range(len(rows)):
             for j in range(len(cols)):
                 if matrix[i][j] is not None:
                     ax.text(j, i, f"{matrix[i][j]:.2f}", ha="center", va="center", fontsize=7)
-        fig.colorbar(im, ax=ax, label="Accuracy")
+        fig.colorbar(im, ax=ax, label=cbar_label)
     ax.set_title(group_name)
     fig.tight_layout()
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
 
 
-def plot_judge_agreement(per_sample: List[Dict[str, Any]], out_dir: Path) -> bool:
+def plot_judge_agreement(
+    per_sample: List[Dict[str, Any]],
+    out_dir: Path,
+    filename: str = "judge_agreement.png",
+) -> bool:
     """散点 + Bland-Altman。需要 per_sample 含 judge1_score/judge2_score。返回是否出图。"""
     pairs: List[Tuple[float, float]] = [
         (float(r["judge1_score"]), float(r["judge2_score"]))
@@ -274,7 +303,7 @@ def plot_judge_agreement(per_sample: List[Dict[str, Any]], out_dir: Path) -> boo
     axes[1].set_title("Bland-Altman")
     axes[1].legend()
     fig.tight_layout()
-    fig.savefig(out_dir / "judge_agreement.png", dpi=150)
+    fig.savefig(out_dir / filename, dpi=150)
     plt.close(fig)
     return True
 
@@ -318,8 +347,9 @@ def render_single(payload: Dict[str, Any], out_dir: Path, prefix: str = "") -> L
         plot_score_group(sk, scores, path, overall)
         written.append(path)
 
-    if plot_judge_agreement(all_per_sample(payload), out_dir):
-        written.append(out_dir / "judge_agreement.png")
+    judge_filename = f"{prefix}judge_agreement.png"
+    if plot_judge_agreement(all_per_sample(payload), out_dir, filename=judge_filename):
+        written.append(out_dir / judge_filename)
     return written
 
 
@@ -333,24 +363,30 @@ def plot_radar_comparison(
     rates_list: List[Dict[str, float]],
     out_path: Path,
 ) -> None:
-    """多模型在某维度(类别>=3)上的准确率雷达图。rates_list[i] 为第 i 个模型的 {split: acc}。"""
+    """多模型在某维度(类别>=3)上的准确率/分数雷达图。rates_list[i] 为第 i 个模型的 {split: val}。"""
     n = len(keys)
     angles = [i / n * 2 * math.pi for i in range(n)]
     angles += angles[:1]  # 闭合
 
-    fig, ax = plt.subplots(figsize=(max(6, n * 0.5 + 3), max(6, n * 0.5 + 3)),
-                           subplot_kw={"polar": True})
+    all_vals = [float(rates[k]) for rates in rates_list for k in keys if k in rates]
+    is_score = _is_score_dimension(group_name, all_vals)
+    rmax = max(10.0, max(all_vals, default=10.0) * 1.1) if is_score else 1.0
+
+    size = min(max(6, n * 0.5 + 3), 24)
+    fig, ax = plt.subplots(figsize=(size, size), subplot_kw={"polar": True})
     ax.set_theta_offset(math.pi / 2)
     ax.set_theta_direction(-1)
     ax.set_xticks(angles[:-1])
     ax.set_xticklabels(keys, fontsize=8)
-    ax.set_ylim(0, 1.0)
+    ax.set_ylim(0, rmax)
     ax.set_rlabel_position(180 / n)
     for lab, rates in zip(labels, rates_list):
-        vals = [float(rates.get(k, 0.0)) for k in keys]
+        # 缺失 split 记为 NaN，不伪造成 0.0
+        vals = [float(rates[k]) if k in rates else float("nan") for k in keys]
         vals += vals[:1]
         ax.plot(angles, vals, linewidth=1.5, label=lab)
-        ax.fill(angles, vals, alpha=0.12)
+        if not any(math.isnan(v) for v in vals):
+            ax.fill(angles, vals, alpha=0.12)
     ax.set_title(f"{group_name} by model", pad=20)
     ax.legend(loc="upper right", bbox_to_anchor=(1.25, 1.1), fontsize=8)
     fig.tight_layout()
@@ -362,6 +398,8 @@ def plot_model_comparison(
     labeled: List[Tuple[str, Dict[str, Any]]],
     out_dir: Path,
 ) -> List[Path]:
+    if not labeled:
+        return []
     out_dir.mkdir(parents=True, exist_ok=True)
     written: List[Path] = []
     labels = [lab for lab, _ in labeled]
@@ -369,7 +407,7 @@ def plot_model_comparison(
 
     # 总体准确率对比
     overall = [float(m.get("accuracy", 0.0)) for m in metrics_list]
-    fig, ax = plt.subplots(figsize=(max(6, len(labels) * 1.2 + 2), 5))
+    fig, ax = plt.subplots(figsize=(min(max(6, len(labels) * 1.2 + 2), 36), 5))
     bars = ax.bar(range(len(labels)), overall, color="#4C8BF5")
     ax.set_xticks(range(len(labels)))
     ax.set_xticklabels(labels, rotation=30, ha="right")
@@ -398,17 +436,29 @@ def plot_model_comparison(
         keys = sorted(set().union(*[set(flat.get(path, {}).keys()) for flat in per_model_dims]))
         if not keys:
             continue
-        safe = path.replace("/", "_")
-        fig, ax = plt.subplots(figsize=(max(7, len(keys) * 0.6 * len(labels) + 2), 5))
+        safe = _safe_name(path)
+        all_vals = [float(flat[path][k]) for flat in per_model_dims for k in keys if k in flat.get(path, {})]
+        is_score = _is_score_dimension(path, all_vals)
+        max_val = max((v for v in all_vals if math.isfinite(v)), default=0.0)
+
+        fig_w = min(max(7, len(keys) * 0.6 * len(labels) + 2), 36)
+        fig, ax = plt.subplots(figsize=(fig_w, 5))
         n = len(labels)
         bw = 0.8 / n
         for mi, (lab, flat) in enumerate(zip(labels, per_model_dims)):
-            vals = [float(flat.get(path, {}).get(k, 0.0)) for k in keys]
+            dim_map = flat.get(path, {})
+            vals = [float(dim_map[k]) if k in dim_map else float("nan") for k in keys]
             xs = [j + (mi - (n - 1) / 2) * bw for j in range(len(keys))]
             ax.bar(xs, vals, width=bw, label=lab)
         ax.set_xticks(range(len(keys)))
         ax.set_xticklabels(keys, rotation=45, ha="right", fontsize=8)
-        ax.set_ylim(0, 1.05); ax.set_ylabel("Accuracy"); ax.set_title(f"{path} by model")
+        if is_score:
+            ax.set_ylim(0, max(10.5, max_val * 1.15) if max_val > 0 else 10.5)
+            ax.set_ylabel("Score")
+        else:
+            ax.set_ylim(0, 1.05)
+            ax.set_ylabel("Accuracy")
+        ax.set_title(f"{path} by model")
         ax.legend(fontsize=8)
         fig.tight_layout()
         p = out_dir / f"model_comparison_{safe}.png"

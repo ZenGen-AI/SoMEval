@@ -3,10 +3,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import time
 from collections import defaultdict
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from src import runner
 
@@ -31,6 +33,11 @@ def run_prediction_stage(
     logger.info("=" * 80)
 
     samples = load_standardized_data(task_config, experiment_config)
+    if not samples:
+        raise ValueError(f"Dataset {task_config['dataset']!r} loaded 0 samples; refusing empty prediction run.")
+    repeats = int(experiment_config.get("repeats", 1))
+    if repeats < 1:
+        raise ValueError(f"experiment_config.repeats must be >= 1, got {repeats!r}")
 
     # 分析题型分布
     type_info = analyze_question_types(samples)
@@ -58,12 +65,15 @@ def run_prediction_stage(
         records = _predict_via_agent(samples, task_config, experiment_config, output_dir)
     else:
         client = runner.create_content_client(experiment_config["llm_config"])
+        pred_kwargs: Dict[str, Any] = {"protocol": experiment_config.get("protocol")}
+        if experiment_config.get("scoring_version") is not None:
+            pred_kwargs["scoring_version"] = experiment_config["scoring_version"]
         records = predict_records(
             samples,
             task_config["dataset"],
             client,
             experiment_config["repeats"],
-            protocol=experiment_config.get("protocol"),
+            **pred_kwargs,
         )
 
     # 展示第一个预测结果的输出示例
@@ -103,34 +113,47 @@ def _predict_via_agent(
 
     agent_config = experiment_config.get("agent_config") or {}
     llm_config = experiment_config["llm_config"]
-    if not agent_config.get("solution_dir"):
-        raise ValueError("agent 配置缺少 solution_dir(参赛方仓库根目录,含 solution.py)。")
+    has_solution_dir = bool(agent_config.get("solution_dir"))
+    has_remote_url = bool(agent_config.get("api_url") or agent_config.get("base_url"))
+    if not has_solution_dir and not has_remote_url:
+        raise ValueError("agent 配置缺少 solution_dir 或远程 api_url/base_url。")
 
     client = AgentClient.from_config(agent_config, llm_config)
 
-    # 本地拉起统一运行时:起 agents/server.py、等就绪、评完关掉。
-    with launch_local_agent(agent_config, client):
+    # 配了 solution_dir 则本地/容器拉起统一运行时；未配则直连远程端点。
+    launcher_cm = launch_local_agent(agent_config, client) if has_solution_dir else nullcontext()
+    with launcher_cm:
+        if not has_solution_dir:
+            health_timeout = float(agent_config.get("health_timeout", 120.0))
+            health_path = agent_config.get("health_path", "/health")
+            if not client.wait_healthy(timeout=health_timeout, health_path=health_path):
+                raise RuntimeError(f"远程 agent 在 {health_timeout:.0f}s 内未就绪: {client.base_url}{health_path}")
         wall_start = time.time()
+        pred_kwargs: Dict[str, Any] = {"protocol": None, "agent_mode": True}
+        if experiment_config.get("scoring_version") is not None:
+            pred_kwargs["scoring_version"] = experiment_config["scoring_version"]
         records = predict_records(
             samples,
             task_config["dataset"],
             client,
             experiment_config["repeats"],
-            protocol=None,
-            agent_mode=True,
+            **pred_kwargs,
         )
         wall_clock = time.time() - wall_start
 
-    total = len(samples) or 1
-    predict_calls = client.get_usage().total_calls
+    effective_samples = len(records) if records else len(samples)
+    total = effective_samples or 1
+    usage = client.get_usage()
     efficiency: Dict[str, Any] = {
         "dataset": task_config["dataset"],
-        "num_samples": len(samples),
+        "num_samples": effective_samples,
         "wall_clock_seconds": round(wall_clock, 3),
         "seconds_per_sample": round(wall_clock / total, 3),
-        # agent /predict 侧的调用数(一条样本一次;失败=重试耗尽/不可重试)。
-        "agent_predict_calls": predict_calls,
-        "agent_predict_failed": client.get_usage().failed_calls,
+        # agent /predict 侧的逻辑样本请求数与底层 HTTP 尝试/重试统计。
+        "agent_predict_calls": usage.total_calls,
+        "agent_http_attempts": getattr(client, "http_attempts", usage.total_calls),
+        "agent_http_retries": getattr(client, "http_retries", 0),
+        "agent_predict_failed": usage.failed_calls,
         # prediction 违反严格格式(mcq_single 单字符 / mcq_multi 字母数组等)的样本数。
         "format_violations": client.format_violations,
     }
@@ -145,6 +168,8 @@ def run_metric_stage(
     task_config: Dict[str, Any],
     experiment_config: Dict[str, Any],
     output_dir: Path,
+    *,
+    task_dir: Optional[Path] = None,
 ) -> Path:
     logger.info("=" * 80)
     logger.info("STAGE 2: JUDGE & METRICS")
@@ -155,10 +180,16 @@ def run_metric_stage(
         raise FileNotFoundError(f"prediction.jsonl not found in {output_dir}")
 
     records = read_prediction_file(prediction_path)
+    if not records:
+        raise ValueError(f"prediction.jsonl is empty in {output_dir}; cannot compute metrics.")
     logger.info(f"Loaded {prediction_path}")
 
-    # 协议优先从记录里读(兼容单独跑 stage=metric)，兜底用 experiment_config。
-    protocol = (records[0].get("protocol") if records else None) or experiment_config.get("protocol")
+    # 协议严格以记录中保存的 protocol 字段为准（区分显式 null 与字段缺失），避免历史 null 误触 del_tom。
+    if "protocol" in records[0]:
+        protocol = records[0]["protocol"]
+    else:
+        protocol = experiment_config.get("protocol")
+    scoring_version = experiment_config.get("scoring_version")
 
     # MCQ 题走 \boxed{} 提取规则判分，只有存在 open 题时才需要按 open_judge 模式建上下文。
     # open_judge 模式 + judge/rubric 参数来自本数据集 config.yaml。
@@ -166,11 +197,15 @@ def run_metric_stage(
     open_mode = task_config.get("open_judge", DEFAULT_OPEN_JUDGE)
     has_open = any(record["prompt_type"] == "open" for record in records)
     if has_open:
-        task_dir = Path(f"tasks/{task_config['dataset']}")
+        resolved_task_dir = (
+            Path(task_dir)
+            if task_dir is not None
+            else (Path(__file__).resolve().parents[2] / "tasks" / task_config["dataset"])
+        )
         open_ctx = build_open_ctx(
             task_config,
             open_mode,
-            task_dir=task_dir,
+            task_dir=resolved_task_dir,
             judge_version=experiment_config.get("judge_version"),
         )
         logger.info(
@@ -188,7 +223,7 @@ def run_metric_stage(
     if is_voting_protocol(protocol):
         from .voting import vote_collapse
         logger.info(f"Protocol '{protocol}': majority voting across {len(records)} predictions...")
-        voted_records, voted_results = vote_collapse(records, open_ctx)
+        voted_records, voted_results = vote_collapse(records, open_ctx, scoring_version=scoring_version)
         metrics = aggregate_metrics(task_config["dataset"], voted_records, voted_results)
         all_metrics = [metrics]
         logger.info(
@@ -220,15 +255,20 @@ def run_metric_stage(
                 logger.info(f"Open judge mode: {open_mode}")
                 if open_mode == "llm_simple":
                     from .judge import judge_prompt
-                    judge_input = judge_prompt(example)
+                    judge_input = judge_prompt(example, scoring_version=scoring_version)
                     logger.info(f"Judge prompt: {judge_input[:400]}...")
+            elif example["prompt_type"] == "mcq_grouped":
+                from .judge import rule_judge_grouped
+                grouped_preview = rule_judge_grouped(example, scoring_version=scoring_version)
+                sub_golds = [s.get("correct_letters") for s in (example.get("meta") or {}).get("sub_questions") or []]
+                logger.info(f"Grouped grading: extracted={grouped_preview.get('extracted')} vs sub_correct={sub_golds}")
             else:
                 from .prompts import extract_record_choice
                 content = (example.get("pred") or {}).get("content") or ""
-                extracted = extract_record_choice(example, str(content))
+                extracted = extract_record_choice(example, str(content), scoring_version=scoring_version)
                 logger.info(f"Rule-based grading: extracted={extracted} vs correct={example['correct_letters']}")
 
-        per_sample_results = judge_repeat(repeat_records, open_ctx=open_ctx)
+        per_sample_results = judge_repeat(repeat_records, open_ctx=open_ctx, scoring_version=scoring_version)
 
         # 展示第一个样本的判分输出
         if repeat == 0 and per_sample_results:
@@ -282,8 +322,10 @@ def run_visualize_stage(
 
 def run_standardized_qa_task(config_path: str) -> None:
     task_config = load_task_config(config_path)
+    task_dir = Path(config_path).resolve().parent
 
     from .open_judge import RUBRIC_JUDGE_VERSIONS
+    from .protocols import SCORING_VERSIONS
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--experiment-config", default="experiment_config.yaml")
@@ -294,25 +336,35 @@ def run_standardized_qa_task(config_path: str) -> None:
         default=None,
         help="Override rubric open-judge preset version (v2 default, v1 legacy).",
     )
+    parser.add_argument(
+        "--scoring-version",
+        type=int,
+        choices=SCORING_VERSIONS,
+        default=None,
+        help="Override extraction/scoring version (2 current, 1 legacy).",
+    )
     args = parser.parse_args()
 
     experiment_config = runner.load_experiment_config(args.experiment_config)
     if args.judge_version is not None:
         experiment_config["judge_version"] = args.judge_version
+    if args.scoring_version is not None:
+        experiment_config["scoring_version"] = args.scoring_version
     # stage 由配置驱动(predict/metric/visualize/all)。
     stage = experiment_config["stage"]
     if stage not in {"predict", "metric", "visualize", "all"}:
         raise ValueError(f"experiment_config.stage must be predict/metric/visualize/all, got {stage!r}")
 
-    # 配置日志：同时输出到控制台和文件
+    # 配置日志：同时输出到控制台和文件（清洗 model_name 中的路径分隔符，避免 FileNotFoundError）。
     from datetime import datetime
     log_dir = Path("logs")
     log_dir.mkdir(exist_ok=True)
 
     model_name = experiment_config["llm_config"]["model_name"]
+    safe_model_name = re.sub(r'[\\/:*?"<>|]+', "_", str(model_name))
     dataset_name = task_config["dataset"]
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_file = log_dir / f"实验_{dataset_name}_{model_name}_{timestamp}.log"
+    log_file = log_dir / f"实验_{dataset_name}_{safe_model_name}_{timestamp}.log"
 
     # 清除之前的 handlers，避免重复配置
     for handler in logging.root.handlers[:]:
@@ -348,13 +400,24 @@ def run_standardized_qa_task(config_path: str) -> None:
     logger.info("=" * 80 + "\n")
 
     model_name = experiment_config["llm_config"]["model_name"]
-    # metric / visualize 只读已有产物，默认复用最新 exp 目录，不新建。
-    if stage in {"metric", "visualize"} and args.exp_dir is None:
-        target_output_dir = find_latest_experiment_dir(
-            task_config["dataset"],
-            model_name,
-            experiment_config["results_path"],
-        )
+    # metric / visualize 只读已有产物，不新建空目录，也不覆盖原始预测阶段的 config.json。
+    if stage in {"metric", "visualize"}:
+        if args.exp_dir is None:
+            target_output_dir = find_latest_experiment_dir(
+                task_config["dataset"],
+                model_name,
+                experiment_config["results_path"],
+            )
+        else:
+            target_output_dir = build_experiment_dir(
+                task_config["dataset"],
+                model_name,
+                experiment_config["results_path"],
+                exp_dir=args.exp_dir,
+                create=False,
+            )
+            if not target_output_dir.is_dir():
+                raise FileNotFoundError(f"Experiment directory does not exist: {target_output_dir}")
     else:
         target_output_dir = build_experiment_dir(
             task_config["dataset"],
@@ -363,13 +426,13 @@ def run_standardized_qa_task(config_path: str) -> None:
             exp_dir=args.exp_dir,
             create=True,
         )
+        save_config(target_output_dir, task_config, experiment_config)
 
     logger.info(f"Output directory: {target_output_dir}\n")
-    save_config(target_output_dir, task_config, experiment_config)
 
     if stage in {"predict", "all"}:
         run_prediction_stage(task_config, experiment_config, target_output_dir)
     if stage in {"metric", "all"}:
-        run_metric_stage(task_config, experiment_config, target_output_dir)
+        run_metric_stage(task_config, experiment_config, target_output_dir, task_dir=task_dir)
     if stage in {"visualize", "all"}:
         run_visualize_stage(task_config, experiment_config, target_output_dir)

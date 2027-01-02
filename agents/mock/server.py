@@ -42,6 +42,13 @@ _ANSWER_TAG = "ANSWER:"
 def render(sample: Dict[str, Any]) -> str:
     """把结构化样本排成纯文本 prompt。选项字母由评测框架给定,必须原样使用。"""
     lines = [sample.get("story", ""), "", sample.get("question", "")]
+    if sample.get("prompt_type") == "mcq_grouped":
+        for i, sub in enumerate(sample.get("sub_questions") or [], start=1):
+            lines.append("")
+            lines.append(f"[Q{i}] {sub.get('question', '')}")
+            for letter, text in (sub.get("options") or {}).items():
+                lines.append(f"{letter}. {text}")
+        return "\n".join(lines)
     options = sample.get("options")
     if options:
         lines.append("")
@@ -76,7 +83,25 @@ def _answer_segment(text: str) -> str:
     return text.strip()
 
 
-def to_prediction(raw: str, prompt_type: str, options: Optional[Dict[str, str]]) -> Any:
+def _extract_valid_letters(text: str, valid_set: set[str]) -> List[str]:
+    upper_tokens = [
+        ch for ch in re.findall(r"(?<![A-Za-z])([A-Z])(?![A-Za-z])", text)
+        if ch in valid_set
+    ]
+    if upper_tokens:
+        return upper_tokens
+    return [
+        ch.upper() for ch in re.findall(r"(?<![A-Za-z])([A-Za-z])(?![A-Za-z])", text)
+        if ch.upper() in valid_set
+    ]
+
+
+def to_prediction(
+    raw: str,
+    prompt_type: str,
+    options: Optional[Dict[str, str]],
+    sub_questions: Optional[List[Dict[str, Any]]] = None,
+) -> Any:
     """把模型自由文本收敛成契约要求的严格格式。
 
     从 `ANSWER:` 行提取,并约束到 options 的合法字母(避免把正文里的字母误当选项)。
@@ -86,24 +111,46 @@ def to_prediction(raw: str, prompt_type: str, options: Optional[Dict[str, str]])
     if prompt_type == "open":
         return segment or (raw.strip() or "(no answer)")
 
+    if prompt_type == "mcq_grouped":
+        parts = [p for p in re.split(r"[,;\s]+", segment) if p]
+        picked_grouped: List[str] = []
+        for i, sub in enumerate(sub_questions or []):
+            valid = list((sub.get("options") or {}).keys())
+            valid_set = set(valid)
+            letter = None
+            if i < len(parts):
+                part_letters = _extract_valid_letters(parts[i], valid_set)
+                if part_letters:
+                    letter = part_letters[0]
+            if letter is None:
+                seg_letters = _extract_valid_letters(segment, valid_set)
+                if i < len(seg_letters):
+                    letter = seg_letters[i]
+                elif seg_letters:
+                    letter = seg_letters[0]
+            picked_grouped.append(letter or (valid[0] if valid else "A"))
+        if picked_grouped:
+            return picked_grouped
+        # 无 sub_questions 时退化为保序字母列表(允许重复)
+        fallback_letters = [ch.upper() for ch in re.findall(r"(?<![A-Za-z])([A-Za-z])(?![A-Za-z])", segment)]
+        return fallback_letters or ["A"]
+
     valid = list((options or {}).keys())
     valid_set = set(valid)
     picked: List[str] = []
     seen = set()
-    for ch in segment.upper():
-        if ch in valid_set and ch not in seen:
+    for ch in _extract_valid_letters(segment, valid_set):
+        if ch not in seen:
             seen.add(ch)
             picked.append(ch)
 
     if prompt_type == "mcq_single":
         return picked[0] if picked else (valid[0] if valid else "A")
 
-    # mcq_multi / mcq_grouped:字母数组。
+    # mcq_multi:升序、去重字母数组。
     if not picked:
         picked = [valid[0]] if valid else ["A"]
-    if prompt_type == "mcq_multi":
-        picked = sorted(set(picked))  # 契约:升序、去重
-    return picked
+    return sorted(set(picked))
 
 
 def ok_response(sample_id: Any, prediction: Any) -> Dict[str, Any]:
@@ -124,24 +171,24 @@ def predict(sample: dict):
     """单轮:渲染样本 + 答题指令 → 调一次模型 → 收敛成严格 prediction。"""
     ptype = sample.get("prompt_type", "open")
     model = sample.get("model") or {}
-    client = _model_client(model)
     prompt = render(sample) + answer_directive(ptype)
-    completion = client.chat.completions.create(
-        model=model.get("model_name", ""),
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.0,
-        max_tokens=2048,
-        # qwen3 系模型非流式调用要求显式关闭 thinking,否则后端返回 400。
-        # 对不认此参数的后端无害(OpenAI 兼容层会忽略未知字段)。
-        extra_body={"enable_thinking": False},
-    )
+    with _model_client(model) as client:
+        completion = client.chat.completions.create(
+            model=model.get("model_name", ""),
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0,
+            max_tokens=2048,
+            # qwen3 系模型非流式调用要求显式关闭 thinking,否则后端返回 400。
+            # 对不认此参数的后端无害(OpenAI 兼容层会忽略未知字段)。
+            extra_body={"enable_thinking": False},
+        )
     raw = completion.choices[0].message.content or ""
-    return to_prediction(raw, ptype, sample.get("options") or {})
+    return to_prediction(raw, ptype, sample.get("options") or {}, sample.get("sub_questions"))
 
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, obj: dict) -> None:
-        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        payload = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -158,11 +205,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/predict":
             self._send(404, error_response(None, "INVALID_REQUEST", False, "not found"))
             return
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0:
+                raise ValueError("negative Content-Length")
+        except ValueError:
+            self._send(400, error_response(None, "INVALID_REQUEST", False, "bad Content-Length"))
+            return
         try:
             sample = json.loads(self.rfile.read(length).decode("utf-8"))
         except Exception:  # noqa: BLE001
             self._send(400, error_response(None, "INVALID_REQUEST", False, "bad json"))
+            return
+        if not isinstance(sample, dict) or not isinstance(sample.get("model"), (dict, type(None))):
+            self._send(400, error_response(None, "INVALID_REQUEST", False, "body must be a JSON object"))
             return
         sample_id = sample.get("sample_id")
         try:

@@ -14,10 +14,13 @@ from src.evaluation.task_metrics import (
 
 
 def _step_kind(record: Dict[str, Any]) -> str:
-    """把 meta.step 归一成 belief_update / belief_matching 两类（与 BU/BM 口径一致）。"""
-    step = first_value(meta(record).get("step"), default="")
-    is_update = step.lower() in {"time_t+1", "time_t1", "t+1", "time_t_1"}
-    return "belief_update" if is_update else "belief_matching"
+    """把 meta.step 归一成 belief_update / belief_matching / unknown。"""
+    step = first_value(meta(record).get("step"), default="").lower()
+    if step in {"time_t+1", "time_t1", "t+1", "time_t_1", "belief_update"}:
+        return "belief_update"
+    if step in {"time_t", "t", "time_t0", "belief_matching"}:
+        return "belief_matching"
+    return "unknown"
 
 
 def compute_metrics(records: List[Dict[str, Any]], per_sample_results: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -35,18 +38,25 @@ def compute_metrics(records: List[Dict[str, Any]], per_sample_results: List[Dict
 
     bu_correct = bu_total = bm_correct = bm_total = 0
     for record, result in zip(records, per_sample_results):
-        if _step_kind(record) == "belief_update":
+        kind = _step_kind(record)
+        if kind == "belief_update":
             bu_total += 1
             bu_correct += int(result["is_correct"])
-        else:
+        elif kind == "belief_matching":
             bm_total += 1
             bm_correct += int(result["is_correct"])
 
     bu_acc = safe_div(bu_correct, bu_total)
     bm_acc = safe_div(bm_correct, bm_total)
-    # BU/BM/BREU 是 Belief-R 官方头条指标：BREU 为整体（overall），BU/BM 为其两个分项 split。
+    # 仅在非空 split 上求均分，避免单侧为空时 BREU 被拉半（(1.0 + 0.0) / 2 = 0.5）。
+    non_empty_accs = []
+    if bu_total > 0:
+        non_empty_accs.append(bu_acc)
+    if bm_total > 0:
+        non_empty_accs.append(bm_acc)
+    breu = sum(non_empty_accs) / len(non_empty_accs) if non_empty_accs else 0.0
     add_dimension(metrics, "belief_reasoning", {
-        "BREU": make_split((bu_acc + bm_acc) / 2, bu_total + bm_total),
+        "BREU": make_split(breu, bu_total + bm_total),
         "BU-Acc": make_split(bu_acc, bu_total),
         "BM-Acc": make_split(bm_acc, bm_total),
     })

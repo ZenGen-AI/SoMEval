@@ -12,86 +12,156 @@ from pydantic import BaseModel
 
 
 def extract_json(text: str) -> Optional[Dict[str, Any]]:
-    """从文本中提取 JSON。
+    """从文本中提取 JSON 字典对象。
 
-    尝试多种方式提取 JSON：
-    1. 直接解析整个文本
-    2. 提取 ```json ... ``` 代码块
-    3. 提取第一个 {} 大括号内容
-
-    Args:
-        text: 包含 JSON 的文本
-
-    Returns:
-        解析后的 JSON 字典，失败返回 None
+    提取顺序（避免非贪婪正则截获嵌套 JSON 里的内层子对象，且绝不从根数组或截断草稿中偷取子对象）：
+    1. 直接解析整个文本（要求为 dict）
+    2. 提取 ```json ... ``` 代码块（要求为 dict；合法非 dict JSON 代码块跳过不降级偷取）
+    3. 使用 JSONDecoder.raw_decode 从左到右仅在顶层扫描平衡 JSON 对象，跳过根数组，遇截断对象立即中止
     """
     text = text.strip()
+    if not text:
+        return None
 
-    # 尝试 1: 直接解析
+    # 尝试 1: 直接解析整个文本（合法非 dict JSON 如数组 [...] 直接拒收，不从数组中偷取子对象）
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
     except json.JSONDecodeError:
         pass
 
     # 尝试 2: 提取 ```json ... ``` 代码块
     matches = re.findall(r'```(?:json)?\s*([\s\S]*?)\s*```', text)
+    saw_non_dict_fenced = False
     for match in matches:
         try:
-            return json.loads(match.strip())
-        except json.JSONDecodeError:
-            continue
-
-    # 尝试 3: 提取 {} 大括号内容
-    matches = re.findall(r'\{[\s\S]*?\}', text)
-    for match in matches:
-        try:
-            return json.loads(match)
-        except json.JSONDecodeError:
-            continue
-
-    # 尝试 4: 提取最外层 {...}（兼容字段值内含花括号的情况）
-    first_brace = text.find("{")
-    last_brace = text.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
-        try:
-            parsed = json.loads(text[first_brace : last_brace + 1])
+            parsed = json.loads(match.strip())
             if isinstance(parsed, dict):
                 return parsed
+            saw_non_dict_fenced = True
         except json.JSONDecodeError:
-            pass
+            continue
+    if saw_non_dict_fenced and not any(
+        re.search(r"^\s*\{", m) for m in matches
+    ):
+        return None
 
-    return None
+    # 尝试 3: 仅在顶层扫描完整 JSON 对象；跳过完整顶层数组，禁止钻入未闭合/截断的 JSON 对象或数组中偷取内层草稿。
+    decoder = json.JSONDecoder()
+    best_obj: Optional[Dict[str, Any]] = None
+    best_span = -1
+    idx = 0
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
+        if ch == "[":
+            try:
+                _, end = decoder.raw_decode(text, idx)
+                idx = end
+                continue
+            except json.JSONDecodeError:
+                if re.match(r"\[\s*[\{\[\"\-\d]", text[idx:]):
+                    break
+                idx += 1
+                continue
+        if ch == "{":
+            try:
+                parsed, end = decoder.raw_decode(text, idx)
+                if isinstance(parsed, dict) and (end - idx) > best_span:
+                    best_obj = parsed
+                    best_span = end - idx
+                idx = end
+                continue
+            except json.JSONDecodeError:
+                # 若是 JSON 对象起始（{"...）却截断/损坏，禁止继续向内部扫描，防止提取内层草稿对象。
+                if re.match(r"\{\s*\"", text[idx:]):
+                    break
+                idx += 1
+                continue
+        idx += 1
+    return best_obj
+
+
+def _format_schema_node(
+    node: Dict[str, Any],
+    defs: Dict[str, Any],
+    indent: int = 2,
+    seen: Optional[set] = None,
+) -> list:
+    """递归格式化 JSON Schema 节点（支持 $ref/$defs、items、anyOf/oneOf、additionalProperties）。"""
+    seen = set() if seen is None else set(seen)
+    prefix = " " * indent
+    if "$ref" in node:
+        ref_name = str(node["$ref"]).split("/")[-1]
+        if ref_name in defs and ref_name not in seen:
+            seen.add(ref_name)
+            return _format_schema_node(defs[ref_name], defs, indent=indent, seen=seen)
+        return [f"{prefix}<{ref_name}>"]
+
+    lines = []
+    properties = node.get("properties")
+    if isinstance(properties, dict):
+        required = set(node.get("required") or [])
+        for field_name, field_schema in properties.items():
+            req_str = " (required)" if field_name in required else " (optional)"
+            desc = field_schema.get("description", "")
+            type_desc, nested_lines = _describe_field_schema(field_schema, defs, indent + 2, seen)
+            suffix = f" - {desc}" if desc else ""
+            lines.append(f"{prefix}{field_name}: {type_desc}{req_str}{suffix}")
+            lines.extend(nested_lines)
+    return lines
+
+
+def _describe_field_schema(
+    field_schema: Dict[str, Any],
+    defs: Dict[str, Any],
+    indent: int,
+    seen: set,
+) -> tuple:
+    if "$ref" in field_schema:
+        ref_name = str(field_schema["$ref"]).split("/")[-1]
+        target = defs.get(ref_name)
+        if isinstance(target, dict) and ref_name not in seen:
+            nested = _format_schema_node(target, defs, indent=indent, seen=seen | {ref_name})
+            return f"object ({ref_name})", nested
+        return ref_name, []
+
+    if "enum" in field_schema:
+        return f"one of: {', '.join(repr(v) for v in field_schema['enum'])}", []
+
+    for union_key in ("anyOf", "oneOf"):
+        variants = field_schema.get(union_key)
+        if isinstance(variants, list):
+            parts = []
+            nested_all = []
+            for variant in variants:
+                t_desc, n_lines = _describe_field_schema(variant, defs, indent, seen)
+                parts.append(t_desc)
+                nested_all.extend(n_lines)
+            return " | ".join(parts), nested_all
+
+    field_type = field_schema.get("type", "any")
+    if field_type == "array" and isinstance(field_schema.get("items"), dict):
+        item_desc, item_nested = _describe_field_schema(field_schema["items"], defs, indent, seen)
+        return f"array of {item_desc}", item_nested
+
+    if field_type == "object":
+        if isinstance(field_schema.get("properties"), dict):
+            return "object", _format_schema_node(field_schema, defs, indent=indent, seen=seen)
+        add_props = field_schema.get("additionalProperties")
+        if isinstance(add_props, dict):
+            val_desc, val_nested = _describe_field_schema(add_props, defs, indent, seen)
+            return f"object<string, {val_desc}>", val_nested
+
+    return str(field_type), []
 
 
 def format_schema_for_prompt(response_object: Type[BaseModel]) -> str:
-    """将 Pydantic Schema 格式化为可读的描述。
-
-    Args:
-        response_object: Pydantic 模型类
-
-    Returns:
-        格式化后的 Schema 描述
-    """
+    """将 Pydantic Schema（含嵌套 $defs/items/anyOf）格式化为可读的描述。"""
     schema_dict = response_object.model_json_schema()
-    properties = schema_dict.get("properties", {})
-    required = schema_dict.get("required", [])
-
+    defs = schema_dict.get("$defs") or schema_dict.get("definitions") or {}
     lines = ["Schema:"]
-    for field_name, field_schema in properties.items():
-        field_type = field_schema.get("type", "any")
-        is_required = field_name in required
-        enum = field_schema.get("enum")
-
-        if enum:
-            type_desc = f"one of: {', '.join(repr(v) for v in enum)}"
-        else:
-            type_desc = field_type
-
-        desc = field_schema.get("description", "")
-        req_str = " (required)" if is_required else " (optional)"
-
-        lines.append(f"  {field_name}: {type_desc}{req_str} - {desc}")
-
+    lines.extend(_format_schema_node(schema_dict, defs, indent=2))
     return "\n".join(lines)
 
 

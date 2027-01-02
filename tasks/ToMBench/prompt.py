@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Dict, Optional
 
 from src.evaluation.lang import get_sample_lang
-from src.evaluation.prompts import boxed_directive, render_options_block
+from src.evaluation.prompts import boxed_directive, prompt_type, render_options_block
 from src.evaluation.protocols import reasoning_for
 from src.evaluation.types import StandardizedSample
 
@@ -80,5 +80,6 @@ def build_prompt(
     # 协议模式(include_instruction=False)由 system prompt 承载 \boxed 指令；
     # legacy 模式(无协议)在 body 末尾补一条，保证仍输出标准 \boxed。
     if include_instruction:
-        body += "\n\n" + boxed_directive(lang, "mcq_single", reasoning=False)
+        ptype = (sample.get("meta") or {}).get("prompt_type_override") or prompt_type(sample["answer"])
+        body += "\n\n" + boxed_directive(lang, ptype, reasoning=False)
     return body.rstrip()

@@ -19,16 +19,117 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+# 最小白名单：只透传 Python 运行与本地计算必需的环境变量，彻底隔离宿主密钥/代理凭证/数据库 URL，
+# 同时保留 TOKENIZERS_PARALLELISM 等合法运行变量。
+_SAFE_ENV_EXACT = frozenset({
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "CONDA_DEFAULT_ENV",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "PYTHONUNBUFFERED",
+    "PYTHONDONTWRITEBYTECODE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "TOKENIZERS_PARALLELISM",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "HF_HOME",
+    "HF_HUB_OFFLINE",
+    "TRANSFORMERS_OFFLINE",
+    "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "PYTORCH_ENABLE_MPS_FALLBACK",
+})
+
+
+def _sanitized_local_env(
+    solution_dir: str,
+    port: int,
+    *,
+    instance_id: Optional[str] = None,
+    pass_env: Optional[List[str]] = None,
+) -> Dict[str, str]:
+    """为 local 子进程构造白名单环境变量，防止参赛代码读取宿主凭证或代理密码。"""
+    allowed = set(_SAFE_ENV_EXACT)
+    for name in pass_env or ():
+        if isinstance(name, str) and name.strip():
+            allowed.add(name.strip())
+    env = {k: v for k, v in os.environ.items() if k in allowed}
+    env["SOLUTION_DIR"] = solution_dir
+    env["PORT"] = str(port)
+    if instance_id:
+        env["AGENT_INSTANCE_ID"] = instance_id
+    return env
+
+
+def _wait_subprocess_healthy(
+    process: subprocess.Popen,
+    client: Any,
+    timeout: float,
+    health_path: str,
+    *,
+    expected_instance_id: Optional[str] = None,
+) -> None:
+    """轮询 /health 同时检查子进程存活与实例身份，防止端口被旧服务占用时误放行。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        code = process.poll()
+        if code is not None:
+            raise RuntimeError(
+                f"agent server 进程启动后即退出(exit={code})；请检查 solution.py 或端口是否已被占用。"
+            )
+        if hasattr(client, "health_ok"):
+            try:
+                healthy = client.health_ok(health_path=health_path, expected_instance_id=expected_instance_id)
+            except TypeError:
+                healthy = client.health_ok(health_path)
+        else:
+            healthy = client.wait_healthy(timeout=0.5, health_path=health_path)
+        if healthy:
+            code = process.poll()
+            if code is not None:
+                raise RuntimeError(
+                    f"检测到 {client.base_url}{health_path} 返回健康，但新拉起的 server 进程已退出(exit={code})，"
+                    "端口可能被旧服务占用，拒绝继续评测。"
+                )
+            return
+        time.sleep(0.2)
+    code = process.poll()
+    raise RuntimeError(
+        f"agent 在 {timeout:.0f}s 内未就绪: {client.base_url}{health_path}"
+        + (f"(server 进程已退出,exit={code})" if code is not None else "")
+    )
 
 # 统一运行时相对仓库根的位置。
 _SERVER_REL_PATH = "agents/server.py"
@@ -96,10 +197,15 @@ def _launch_subprocess_agent(agent_config: Dict[str, Any], client: Any):
     if not server_path.is_file():
         raise RuntimeError(f"找不到统一运行时:{server_path}")
 
-    port = _port_from_base_url(agent_config.get("api_url", ""), default=8100)
-    env = dict(os.environ)
-    env["SOLUTION_DIR"] = solution_dir
-    env["PORT"] = str(port)
+    agent_url = agent_config.get("api_url") or agent_config.get("base_url") or ""
+    port = _port_from_base_url(agent_url, default=8100)
+    instance_id = uuid.uuid4().hex
+    env = _sanitized_local_env(
+        solution_dir,
+        port,
+        instance_id=instance_id,
+        pass_env=agent_config.get("pass_env"),
+    )
 
     process: Optional[subprocess.Popen] = None
     try:
@@ -113,13 +219,13 @@ def _launch_subprocess_agent(agent_config: Dict[str, Any], client: Any):
         health_timeout = float(agent_config.get("health_timeout", 120.0))
         health_path = agent_config.get("health_path", "/health")
         logger.info(f"[agent] 等待 {client.base_url}{health_path} 就绪(≤{health_timeout:.0f}s)...")
-        if not client.wait_healthy(timeout=health_timeout, health_path=health_path):
-            # 进程可能已因加载 solution.py 失败而退出;附带退出码便于排查。
-            code = process.poll()
-            raise RuntimeError(
-                f"agent 在 {health_timeout:.0f}s 内未就绪: {client.base_url}{health_path}"
-                + (f"(server 进程已退出,exit={code})" if code is not None else "")
-            )
+        _wait_subprocess_healthy(
+            process,
+            client,
+            health_timeout,
+            health_path,
+            expected_instance_id=instance_id,
+        )
         logger.info("[agent] 就绪,开始评测。")
 
         yield
@@ -132,6 +238,10 @@ def _launch_subprocess_agent(agent_config: Dict[str, Any], client: Any):
                     process.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
             except ProcessLookupError:
                 pass
 
@@ -283,7 +393,8 @@ def launch_docker_agent(agent_config: Dict[str, Any], client: Any):
     if not os.path.isfile(os.path.join(solution_dir, "solution.py")):
         raise RuntimeError(f"solution_dir 下找不到 solution.py:{solution_dir}")
 
-    host_port = _port_from_base_url(agent_config.get("api_url", ""), default=8100)
+    agent_url = agent_config.get("api_url") or agent_config.get("base_url") or ""
+    host_port = _port_from_base_url(agent_url, default=8100)
     build_timeout = float(agent_config.get("build_timeout", 600.0))
     # 镜像/容器名:用端口区分,避免并行评测多个 agent 撞名。
     base_tag = f"someval-agent-base:{host_port}"

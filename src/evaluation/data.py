@@ -25,14 +25,20 @@ def normalize_text_list(value: Any) -> List[str]:
     if value is None:
         return []
     if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
+        return [str(item).strip() for item in value if item is not None and str(item).strip()]
     text = str(value).strip()
     return [text] if text else []
 
 
 def build_sample_id(row: Dict[str, Any], index: int) -> str:
     meta = row["meta"]
-    return str(row.get("sample_id") or meta.get("id") or f"sample_{index}")
+    raw_sid = row.get("sample_id")
+    if raw_sid is not None and str(raw_sid).strip() != "":
+        return str(raw_sid)
+    raw_meta_id = meta.get("id")
+    if raw_meta_id is not None and str(raw_meta_id).strip() != "":
+        return str(raw_meta_id)
+    return f"sample_{index}"
 
 
 def normalize_sample(row: Dict[str, Any], index: int) -> StandardizedSample:
@@ -74,14 +80,27 @@ def load_standardized_data(
     dataset_config: Dict[str, Any],
     experiment_config: Dict[str, Any],
 ) -> List[StandardizedSample]:
-    # 这里只读取已经标准化完成的数据，不再兼容原始异构字段。
+    # 先加载全量（含 variant 过滤），若有任务级 prepare_samples（如 EmoBench 合并 EU 成对样本）
+    # 则先构造完整评测单位，再执行 max_samples 抽样，避免随机行抽样拆散配对题。
+    import random
+    from .prompt_loaders import load_task_prepare_samples
+
+    dataset_name = dataset_config["dataset"]
+    max_samples = experiment_config.get("max_samples") or 0
+    prepare = load_task_prepare_samples(dataset_name)
+
     rows = runner.load_and_limit_data(
         subset=dataset_config["path"],
         datasets_root=experiment_config["normalized_datasets_path"],
-        max_samples=experiment_config["max_samples"],
-        allowed_variants=experiment_config.get("dataset_variants", {}).get(dataset_config["dataset"]),
+        max_samples=0 if prepare is not None else max_samples,
+        allowed_variants=experiment_config.get("dataset_variants", {}).get(dataset_name),
     )
     samples = [normalize_sample(row, index) for index, row in enumerate(rows)]
+    if prepare is not None:
+        samples = prepare(samples)
+        if max_samples > 0:
+            seed = int(experiment_config.get("seed", 42))
+            samples = random.Random(seed).sample(samples, min(max_samples, len(samples)))
     return samples
 
 
@@ -93,8 +112,10 @@ def analyze_question_types(samples: List[StandardizedSample]) -> Dict[str, Any]:
     from .prompts import prompt_type
 
     for sample in samples:
-        # 与 prompt_type 用同一判定:无干扰项且唯一正确答案才算开放题。
-        if prompt_type(sample["answer"]) == "open":
+        # 优先尊重任务级 prompt_type_override（如 EmoBench mcq_grouped、FictionalQA open）。
+        override = (sample.get("meta") or {}).get("prompt_type_override")
+        effective_type = override or prompt_type(sample["answer"])
+        if effective_type == "open":
             open_count += 1
         else:
             mcq_count += 1

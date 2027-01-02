@@ -22,6 +22,7 @@ def run_dataset(
     experiment_config_path: str,
     exp_dir: Optional[str],
     judge_version: Optional[str] = None,
+    scoring_version: Optional[int] = None,
 ) -> bool:
     run_script = Path(f"tasks/{dataset}/run.py")
     if not run_script.exists():
@@ -43,6 +44,8 @@ def run_dataset(
         command.extend(["--exp-dir", exp_dir])
     if judge_version:
         command.extend(["--judge-version", judge_version])
+    if scoring_version is not None:
+        command.extend(["--scoring-version", str(scoring_version)])
 
     try:
         subprocess.run(
@@ -79,6 +82,13 @@ def main() -> None:
         default=None,
         help="Override rubric open-judge preset version (v2 default, v1 legacy).",
     )
+    parser.add_argument(
+        "--scoring-version",
+        type=int,
+        choices=(1, 2),
+        default=None,
+        help="Override extraction/scoring version (2 current, 1 legacy).",
+    )
     args = parser.parse_args()
 
     # stage / datasets 统一从 experiment_config 读取。
@@ -106,7 +116,13 @@ def main() -> None:
     failed = [
         dataset
         for dataset in datasets
-        if not run_dataset(dataset, args.experiment_config, args.exp_dir, args.judge_version)
+        if not run_dataset(
+            dataset,
+            args.experiment_config,
+            args.exp_dir,
+            args.judge_version,
+            args.scoring_version,
+        )
     ]
 
     if failed:

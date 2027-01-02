@@ -15,13 +15,32 @@ from .plots import load_metrics, render_single, plot_model_comparison
 
 
 def _label_for(path: str) -> str:
-    parts = Path(path).resolve().parts
-    if "results" in parts:
-        i = parts.index("results")
-        # results/<dataset>/<model>/<exp>
-        if len(parts) > i + 2:
-            return parts[i + 2]
-    return Path(path).name
+    p = Path(path).resolve()
+    parts = p.parts
+    result_indices = [idx for idx, seg in enumerate(parts) if seg == "results"]
+    if result_indices:
+        i = result_indices[-1]
+        # results/<dataset>/<model...>/<exp>[/metrics.json]，兼容含 "/" 的模型名（如 Qwen/Qwen3-32B）
+        tail = list(parts[i + 2:])
+        if tail and tail[-1] == "metrics.json":
+            tail.pop()
+        if len(tail) > 1 and tail[-1].startswith("exp_"):
+            tail.pop()
+        if tail:
+            return "__".join(tail)
+    if p.is_file():
+        return p.parent.name or p.stem
+    return p.name
+
+
+def _unique_label(base: str, used: set[str]) -> str:
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
 
 
 def main() -> None:
@@ -35,9 +54,10 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     labeled: list[Tuple[str, dict]] = []
+    used_labels: set[str] = set()
     for res in args.results:
         payload = load_metrics(res)
-        label = _label_for(res)
+        label = _unique_label(_label_for(res), used_labels)
         labeled.append((label, payload))
         sub = out_dir / label if len(args.results) > 1 else out_dir
         written = render_single(payload, sub, prefix="")

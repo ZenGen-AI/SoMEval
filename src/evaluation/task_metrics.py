@@ -15,6 +15,8 @@ def meta(record: Dict[str, Any]) -> Dict[str, Any]:
 def first_value(value: Any, default: str = "unknown") -> str:
     if isinstance(value, list):
         for item in value:
+            if item is None:
+                continue
             text = str(item).strip()
             if text:
                 return text
@@ -35,10 +37,11 @@ def by_meta(key: str) -> Callable[[Dict[str, Any]], List[str]]:
 
 def value_list(value: Any) -> List[str]:
     if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    if value in (None, ""):
+        return [str(item).strip() for item in value if item is not None and str(item).strip()]
+    if value is None:
         return []
-    return [str(value).strip()]
+    text = str(value).strip()
+    return [text] if text else []
 
 
 def update_group(stats: Dict[str, Dict[str, int]], key: Any, is_correct: bool) -> None:

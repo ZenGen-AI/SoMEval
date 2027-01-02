@@ -18,6 +18,11 @@ def pred_content(record: Dict[str, Any]) -> Any:
     return (record.get("pred") or {}).get("content")
 
 
+def is_empty_content(content: Any) -> bool:
+    """判定模型输出是否为空（None、空串或纯空白字符）。"""
+    return content is None or not str(content).strip()
+
+
 def serialize_llm_response(response: LLMResponse | None) -> Dict[str, Any]:
     if response is None:
         return {"content": None, "reasoning": ""}
@@ -30,10 +35,14 @@ def serialize_llm_response(response: LLMResponse | None) -> Dict[str, Any]:
     else:
         serialized_content = content
 
-    return {
+    payload: Dict[str, Any] = {
         "content": serialized_content,
-        "reasoning": response.reasoning,
+        "reasoning": response.reasoning or "",
     }
+    finish_reason = getattr(response, "finish_reason", None)
+    if finish_reason is not None:
+        payload["finish_reason"] = finish_reason
+    return payload
 
 
 def write_prediction_file(output_dir: Path, records: List[Dict[str, Any]]) -> Path:

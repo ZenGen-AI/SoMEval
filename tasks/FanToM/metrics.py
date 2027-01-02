@@ -47,10 +47,13 @@ def _question_type(record: Dict[str, Any]) -> str:
 
 def _snippet_id(record: Dict[str, Any]) -> str:
     record_meta = meta(record)
-    snippet_id = str(record_meta.get("snippet_id") or "").strip()
-    if snippet_id:
-        return snippet_id
-    sample_id = str(record_meta.get("id") or record.get("sample_id") or "")
+    raw_snippet = record_meta.get("snippet_id")
+    if raw_snippet is not None and str(raw_snippet).strip() != "":
+        return str(raw_snippet).strip()
+    raw_id = record_meta.get("id")
+    if raw_id is None or str(raw_id).strip() == "":
+        raw_id = record.get("sample_id")
+    sample_id = str(raw_id) if raw_id is not None else ""
     return sample_id.split("__")[0] if "__" in sample_id else (sample_id or "unknown")
 
 

@@ -43,8 +43,9 @@ DIM_SPECS: List[Any] = [
 
 
 def _is_qualified(record: Dict[str, Any]) -> bool:
-    """meta.review_pass 缺失时默认合格，保证未打标数据/其他数据集不受影响。"""
-    return bool(meta(record).get("review_pass", True))
+    """meta.review_pass 缺失或为 None 时默认合格，保证未打标/PyArrow nullable struct 不被误判不合格。"""
+    val = meta(record).get("review_pass")
+    return True if val is None else bool(val)
 
 
 def _add_q4_dimension(

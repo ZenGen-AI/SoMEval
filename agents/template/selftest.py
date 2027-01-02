@@ -31,17 +31,22 @@ from typing import Any, List, Optional, Tuple
 from solution import predict
 
 _HERE = Path(__file__).resolve().parent
-_LETTER_RE = re.compile(r"^[A-Z]$")
+_LETTER_RE = re.compile(r"\A[A-Z]\Z")
 
 
 # ---------------------------------------------------------------------------
 # 严格格式校验(与提交后线上校验规则一致)
 # ---------------------------------------------------------------------------
 
-def validate(prompt_type: str, prediction: Any, options_letters: List[str]) -> Tuple[bool, str]:
+def validate(
+    prompt_type: str,
+    prediction: Any,
+    options_letters: List[str],
+    sub_questions: Optional[List[dict]] = None,
+) -> Tuple[bool, str]:
     """返回 (ok, reason)。ok=False 时 reason 说明为何违约。"""
     if prompt_type == "mcq_single":
-        if not (isinstance(prediction, str) and _LETTER_RE.match(prediction)):
+        if not (isinstance(prediction, str) and _LETTER_RE.fullmatch(prediction)):
             return False, 'mcq_single 只接受单个大写字母字符串,如 "A"'
         if options_letters and prediction not in options_letters:
             return False, f"字母 {prediction!r} 不在本题选项 {options_letters} 内"
@@ -52,7 +57,7 @@ def validate(prompt_type: str, prediction: Any, options_letters: List[str]) -> T
             return False, 'mcq_multi 只接受大写字母数组,如 ["A","C"](禁止字符串 "A,C")'
         if not prediction:
             return False, "mcq_multi 至少含一个字母"
-        if any(not (isinstance(x, str) and _LETTER_RE.match(x)) for x in prediction):
+        if any(not (isinstance(x, str) and _LETTER_RE.fullmatch(x)) for x in prediction):
             return False, "mcq_multi 每个元素须为单个大写字母"
         if len(set(prediction)) != len(prediction):
             return False, "mcq_multi 不允许重复字母"
@@ -65,8 +70,18 @@ def validate(prompt_type: str, prediction: Any, options_letters: List[str]) -> T
     if prompt_type == "mcq_grouped":
         if not isinstance(prediction, list) or not prediction:
             return False, "mcq_grouped 只接受非空大写字母数组,顺序对应各子问"
-        if any(not (isinstance(x, str) and _LETTER_RE.match(x)) for x in prediction):
+        if any(not (isinstance(x, str) and _LETTER_RE.fullmatch(x)) for x in prediction):
             return False, "mcq_grouped 每个元素须为单个大写字母"
+        if sub_questions is not None:
+            if len(prediction) != len(sub_questions):
+                return (
+                    False,
+                    f"mcq_grouped 长度不符:期望 {len(sub_questions)} 个字母(子问数),当前 {len(prediction)} 个",
+                )
+            for idx, (ans, sub) in enumerate(zip(prediction, sub_questions), start=1):
+                sub_opts = list((sub.get("options") or {}).keys())
+                if sub_opts and ans not in sub_opts:
+                    return False, f"mcq_grouped 第 {idx} 个子问字母 {ans!r} 不在该子问选项 {sub_opts} 内"
         return True, ""
 
     if prompt_type == "open":
@@ -75,13 +90,6 @@ def validate(prompt_type: str, prediction: Any, options_letters: List[str]) -> T
         return False, "open 只接受非空字符串"
 
     return False, f"未知 prompt_type: {prompt_type!r}"
-
-
-def _expected_len_hint(sample: dict) -> Optional[int]:
-    """mcq_grouped 期望的答案长度(子问数),用于额外提示(非硬性校验)。"""
-    if sample.get("prompt_type") == "mcq_grouped":
-        return len(sample.get("sub_questions") or [])
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -140,16 +148,10 @@ def main() -> int:
             print(f"[FAIL] {sid} ({ptype}): predict 抛异常: {error!r}")
             continue
 
-        ok, reason = validate(ptype, prediction, options_letters)
-        hint = ""
-        exp_len = _expected_len_hint(sample)
-        if ok and exp_len is not None and isinstance(prediction, list) and len(prediction) != exp_len:
-            # 长度不符不判 FAIL(实际子问数以线上题目为准),但给出提示。
-            hint = f"  (提示:mcq_grouped 期望 {exp_len} 个字母,当前 {len(prediction)} 个)"
-
+        ok, reason = validate(ptype, prediction, options_letters, sub_questions=sample.get("sub_questions"))
         if ok:
             passed += 1
-            print(f"[PASS] {sid} ({ptype}): {json.dumps(prediction, ensure_ascii=False)}{hint}")
+            print(f"[PASS] {sid} ({ptype}): {json.dumps(prediction, ensure_ascii=False)}")
         else:
             failed += 1
             print(f"[FAIL] {sid} ({ptype}): {json.dumps(prediction, ensure_ascii=False)}\n        → {reason}")

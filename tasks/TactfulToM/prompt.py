@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from src.evaluation.lang import get_sample_lang
 from src.evaluation.prompts import boxed_directive, prompt_type, render_options_block
@@ -27,6 +27,18 @@ BODY = """# Context:
 {options_block}"""
 
 
+def prepare_samples(samples: List[StandardizedSample]) -> List[StandardizedSample]:
+    """list 类题型统一设为 mcq_multi（幂等），避免单正确项时泄漏答案个数。"""
+    out: List[StandardizedSample] = []
+    for sample in samples:
+        meta = dict(sample.get("meta") or {})
+        qtype = str(meta.get("question_type") or meta.get("qtype") or "").lower()
+        if "list" in qtype:
+            meta["prompt_type_override"] = "mcq_multi"
+        out.append({**sample, "meta": meta})
+    return out
+
+
 def build_system_prompt(sample, protocol: str, lang: str, prompt_type: str) -> str:
     return SYS + " " + boxed_directive(lang, prompt_type, reasoning_for(protocol))
 
@@ -36,12 +48,14 @@ def build_prompt(
     option_map: Optional[Dict[str, str]],
     include_instruction: bool = True,
 ) -> str:
-    lang = get_sample_lang(sample.get("meta"))
+    meta = sample.get("meta") or {}
+    lang = get_sample_lang(meta)
     body = BODY.format(
         context=sample["story"],
         question=sample["question"],
         options_block=render_options_block(option_map or {}),
     )
     if include_instruction:
-        body += "\n\n" + boxed_directive(lang, prompt_type(sample["answer"]), reasoning=False)
+        ptype = meta.get("prompt_type_override") or prompt_type(sample["answer"])
+        body += "\n\n" + boxed_directive(lang, ptype, reasoning=False)
     return body.rstrip()

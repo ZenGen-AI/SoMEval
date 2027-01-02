@@ -29,9 +29,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Tuple
 
 PORT = int(os.environ.get("PORT", "8100"))
+_INSTANCE_ID = os.environ.get("AGENT_INSTANCE_ID")
 
 # 请求体里属于「模型连接信息」的字段名;其余字段组成 sample。
 _MODEL_KEY = "model"
+_VALID_PROMPT_TYPES = ("mcq_single", "mcq_multi", "mcq_grouped", "open")
 
 
 # ---------------------------------------------------------------------------
@@ -58,9 +60,12 @@ def _load_predict() -> Callable[[Dict[str, Any], Dict[str, Any]], Any]:
     if spec is None or spec.loader is None:
         raise SystemExit(f"[agent] 无法加载 solution.py:{solution_path}")
     module = importlib.util.module_from_spec(spec)
+    # 提前注册到 sys.modules，确保 @dataclass / typing.get_type_hints() 在模块加载期间可用。
+    sys.modules["solution"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as error:  # noqa: BLE001 —— solution.py 顶层执行报错
+        sys.modules.pop("solution", None)
         traceback.print_exc()
         raise SystemExit(f"[agent] 加载 solution.py 失败:{error}") from error
 
@@ -88,12 +93,13 @@ def _error(sample_id: Any, code: str, retryable: bool, message: str = "") -> Dic
     err: Dict[str, Any] = {"code": code, "retryable": retryable}
     if message:
         err["message"] = message[:200]
-    return {"sample_id": sample_id, "error": err}
+    sid = str(sample_id) if isinstance(sample_id, str) and sample_id.strip() else ""
+    return {"sample_id": sid, "error": err}
 
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, obj: Dict[str, Any]) -> None:
-        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        payload = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -102,24 +108,89 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         if self.path == "/health":
-            self._send(200, {"status": "ok"})
+            payload: Dict[str, Any] = {"status": "ok"}
+            if _INSTANCE_ID:
+                payload["instance_id"] = _INSTANCE_ID
+            self._send(200, payload)
         else:
-            self._send(404, _error(None, "INVALID_REQUEST", False, "not found"))
+            self._send(404, _error("", "INVALID_REQUEST", False, "not found"))
 
     def do_POST(self):  # noqa: N802
         if self.path != "/predict":
-            self._send(404, _error(None, "INVALID_REQUEST", False, "not found"))
+            self._send(404, _error("", "INVALID_REQUEST", False, "not found"))
             return
 
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0:
+                raise ValueError("negative Content-Length")
+        except ValueError:
+            self._send(400, _error("", "INVALID_REQUEST", False, "bad Content-Length"))
+            return
+
         try:
             body = json.loads(self.rfile.read(length).decode("utf-8"))
         except Exception:  # noqa: BLE001
-            self._send(400, _error(None, "INVALID_REQUEST", False, "bad json"))
+            self._send(400, _error("", "INVALID_REQUEST", False, "bad json"))
+            return
+
+        if not isinstance(body, dict) or not isinstance(body.get(_MODEL_KEY), (dict, type(None))):
+            self._send(400, _error("", "INVALID_REQUEST", False, "request body must be a JSON object"))
             return
 
         sample, model = _split_body(body)
         sample_id = sample.get("sample_id")
+        if not isinstance(sample_id, str) or not sample_id.strip():
+            self._send(400, _error("", "INVALID_REQUEST", False, "missing or invalid sample_id"))
+            return
+        if "prompt_type" not in sample or not isinstance(sample.get("prompt_type"), str) or not sample["prompt_type"].strip():
+            self._send(400, _error(sample_id, "INVALID_REQUEST", False, "missing or invalid prompt_type"))
+            return
+        ptype = sample["prompt_type"]
+        if ptype not in _VALID_PROMPT_TYPES:
+            self._send(422, _error(sample_id, "UNSUPPORTED_PROMPT_TYPE", False, f"unsupported prompt_type: {ptype!r}"))
+            return
+        lang = sample.get("lang")
+        if lang not in ("en", "zh"):
+            self._send(400, _error(sample_id, "INVALID_REQUEST", False, "missing or invalid lang (expected 'en' or 'zh')"))
+            return
+        if not isinstance(sample.get("story"), str):
+            self._send(400, _error(sample_id, "INVALID_REQUEST", False, "missing or invalid story"))
+            return
+        question = sample.get("question")
+        if not isinstance(question, str) or not question.strip():
+            self._send(400, _error(sample_id, "INVALID_REQUEST", False, "missing or invalid question"))
+            return
+        if not isinstance(model, dict) or any(
+            not isinstance(model.get(k), str) or not model[k].strip()
+            for k in ("api_url", "api_key", "model_name")
+        ):
+            self._send(400, _error(sample_id, "INVALID_REQUEST", False, "missing or invalid model credentials"))
+            return
+
+        def _valid_options_dict(opts: Any) -> bool:
+            if not isinstance(opts, dict) or len(opts) < 2:
+                return False
+            return all(
+                isinstance(k, str) and len(k) == 1 and "A" <= k <= "Z" and isinstance(v, str)
+                for k, v in opts.items()
+            )
+
+        if ptype in ("mcq_single", "mcq_multi"):
+            if not _valid_options_dict(sample.get("options")):
+                self._send(400, _error(sample_id, "INVALID_REQUEST", False, "MCQ requires options dict with >=2 A-Z keys"))
+                return
+        if ptype == "mcq_grouped":
+            subs = sample.get("sub_questions")
+            if not isinstance(subs, list) or not subs or any(
+                not isinstance(item, dict)
+                or not isinstance(item.get("question"), str)
+                or not item["question"].strip()
+                or not _valid_options_dict(item.get("options"))
+                for item in subs
+            ):
+                self._send(400, _error(sample_id, "INVALID_REQUEST", False, "mcq_grouped requires valid non-empty sub_questions"))
+                return
 
         try:
             prediction = PREDICT(sample, model)
@@ -131,7 +202,11 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # prediction 原样回传;格式校验由框架完成(格式不符 → 该题判错)。
-        self._send(200, {"sample_id": sample_id, "prediction": prediction})
+        # 先序列化，避免不可 JSON 序列化的返回值在响应途中断开连接。
+        try:
+            self._send(200, {"sample_id": sample_id, "prediction": prediction})
+        except (TypeError, ValueError) as error:
+            self._send(500, _error(sample_id, "INTERNAL", False, f"non-serializable prediction: {error}"))
 
     def log_message(self, *args):  # 静音默认访问日志
         return

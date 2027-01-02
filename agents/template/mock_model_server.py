@@ -55,7 +55,15 @@ def _fake_answer(prompt: str) -> str:
     grouped = "sub-question" in low or "per sub" in low
 
     if grouped:
-        # 每个子问给一个字母(这里简单地对每个字母各挑一次;predict 会按子问 options 再校准)。
+        # 按子问块 ([Q1]/[Q2] 或 Question 1/2) 逐个从各自选项中随机挑一个字母。
+        blocks = re.split(r"(?m)(?=^\s*(?:\[Q\d+\]|Question\s+\d+))", prompt)
+        sub_blocks = [b for b in blocks if re.match(r"^\s*(?:\[Q\d+\]|Question\s+\d+)", b)]
+        if sub_blocks:
+            picks = []
+            for block in sub_blocks:
+                block_letters = _letters_in_prompt(block) or letters
+                picks.append(random.choice(block_letters))
+            return "Analysis...\nANSWER: " + ",".join(picks)
         picks = [random.choice(letters) for _ in range(max(1, len(letters)))]
         return "Analysis...\nANSWER: " + ",".join(picks)
 
@@ -81,11 +89,20 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.rstrip("/").endswith("/chat/completions"):
             self._send(404, {"error": {"message": "not found"}})
             return
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0:
+                raise ValueError("negative Content-Length")
+        except ValueError:
+            self._send(400, {"error": {"message": "bad Content-Length"}})
+            return
         try:
             body = json.loads(self.rfile.read(length).decode("utf-8"))
         except Exception:  # noqa: BLE001
             self._send(400, {"error": {"message": "bad json"}})
+            return
+        if not isinstance(body, dict):
+            self._send(400, {"error": {"message": "body must be a JSON object"}})
             return
 
         messages = body.get("messages") or []
