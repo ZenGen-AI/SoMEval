@@ -42,7 +42,7 @@ def test_prediction_request_body(tmp_path, options):
     assert (body["temperature"], body["top_p"], body["max_tokens"]) == (0.6, 0.95, 32768)
 
 
-@pytest.mark.parametrize("effort", [True, 1, "", "  "])
+@pytest.mark.parametrize("effort", [True, 1, "", "  ", "${UNSET_REASONING_EFFORT}"])
 def test_invalid_effort(tmp_path, effort):
     with pytest.raises(ValueError, match="reasoning_effort"):
         client_for(tmp_path, reasoning_effort=effort)
@@ -51,3 +51,36 @@ def test_invalid_effort(tmp_path, effort):
 def test_direct_does_not_silently_enable_thinking(tmp_path):
     with pytest.raises(ValueError, match="enable_thinking"):
         client_for(tmp_path, protocol="direct", reasoning_effort="high")
+
+
+@pytest.mark.parametrize("effort", ["none", "NONE", " none "])
+def test_direct_accepts_none_case_insensitively(tmp_path, effort):
+    client = client_for(tmp_path, protocol="direct", reasoning_effort=effort)
+    assert client.reasoning_effort == effort.strip()
+
+
+def test_direct_init_supports_optional_reasoning_effort():
+    from src.llm.content_client import ContentClient
+
+    default_client = ContentClient(
+        model_name="demo", api_key="test", api_url="https://example.invalid/v1"
+    )
+    assert default_client.reasoning_effort is None
+
+    explicit_client = ContentClient(
+        model_name="demo",
+        api_key="test",
+        api_url="https://example.invalid/v1",
+        enable_thinking=True,
+        reasoning_effort="xhigh",
+    )
+    assert explicit_client.reasoning_effort == "xhigh"
+
+    with pytest.raises(ValueError, match="enable_thinking"):
+        ContentClient(
+            model_name="demo",
+            api_key="test",
+            api_url="https://example.invalid/v1",
+            enable_thinking=False,
+            reasoning_effort="high",
+        )

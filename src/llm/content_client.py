@@ -3,6 +3,7 @@ Content Client - 负责文本生成
 """
 
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
@@ -13,6 +14,26 @@ from .client import LLMClient, LLMResponse
 from .llm_utils import build_extra_body
 
 # 日志已由基类 client.py 在模块导入时统一 basicConfig，这里不再重复配置。
+
+_UNRESOLVED_ENV_RE = re.compile(r"\$\{[^}]+\}")
+
+
+def _validate_reasoning_effort(
+    effort: Any,
+    enable_thinking: Optional[bool],
+) -> Optional[str]:
+    if effort is None:
+        return None
+    if not isinstance(effort, str) or not effort.strip():
+        raise ValueError("llm.reasoning_effort must be a non-empty string or null")
+    normalized = effort.strip()
+    if _UNRESOLVED_ENV_RE.search(normalized):
+        raise ValueError(
+            f"llm.reasoning_effort contains unresolved environment variable placeholder: {normalized!r}"
+        )
+    if enable_thinking is False and normalized.lower() != "none":
+        raise ValueError("reasoning_effort conflicts with enable_thinking=false")
+    return normalized
 
 
 class ContentClient(LLMClient):
@@ -26,16 +47,46 @@ class ContentClient(LLMClient):
 
     reasoning_effort: Optional[str] = None
 
+    def __init__(
+        self,
+        model_name: str,
+        api_key: str,
+        api_url: str,
+        temperature: Optional[float] = 0.6,
+        max_tokens: int = 32768,
+        top_p: float = 0.95,
+        top_k: Optional[int] = 20,
+        presence_penalty: Optional[float] = 2,
+        enable_thinking: Optional[bool] = False,
+        max_workers: int = 32,
+        system_prompt: str = "",
+        timeout: float = 1200.0,
+        reasoning_effort: Optional[str] = None,
+    ):
+        super().__init__(
+            model_name=model_name,
+            api_key=api_key,
+            api_url=api_url,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            top_p=top_p,
+            top_k=top_k,
+            presence_penalty=presence_penalty,
+            enable_thinking=enable_thinking,
+            max_workers=max_workers,
+            system_prompt=system_prompt,
+            timeout=timeout,
+        )
+        self.reasoning_effort = _validate_reasoning_effort(
+            reasoning_effort, self.enable_thinking
+        )
+
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "ContentClient":
         client = super().from_config(config)
-        effort = config.get("reasoning_effort")
-        if effort is not None:
-            if not isinstance(effort, str) or not effort.strip():
-                raise ValueError("llm.reasoning_effort must be a non-empty string or null")
-            if client.enable_thinking is False and effort.strip() != "none":
-                raise ValueError("reasoning_effort conflicts with enable_thinking=false")
-            client.reasoning_effort = effort.strip()
+        client.reasoning_effort = _validate_reasoning_effort(
+            config.get("reasoning_effort"), client.enable_thinking
+        )
         return client
 
     def generate(
