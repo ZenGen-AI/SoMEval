@@ -5,7 +5,7 @@ Content Client - 负责文本生成
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from tqdm import tqdm
 
@@ -23,6 +23,20 @@ class ContentClient(LLMClient):
     - generate(): 单次文本生成
     - batch_generate(): 批量并行文本生成
     """
+
+    reasoning_effort: Optional[str] = None
+
+    @classmethod
+    def from_config(cls, config: Dict[str, Any]) -> "ContentClient":
+        client = super().from_config(config)
+        effort = config.get("reasoning_effort")
+        if effort is not None:
+            if not isinstance(effort, str) or not effort.strip():
+                raise ValueError("llm.reasoning_effort must be a non-empty string or null")
+            if client.enable_thinking is False and effort.strip() != "none":
+                raise ValueError("reasoning_effort conflicts with enable_thinking=false")
+            client.reasoning_effort = effort.strip()
+        return client
 
     def generate(
         self,
@@ -42,6 +56,10 @@ class ContentClient(LLMClient):
             LLMResponse with generated content and reasoning
         """
         extra_body = build_extra_body(self.top_k, self.enable_thinking)
+
+        if self.reasoning_effort is not None:
+            # extra_body is merged into the JSON root even on older OpenAI SDKs.
+            extra_body["reasoning_effort"] = self.reasoning_effort
 
         # 构建消息列表，如果配置了 system_prompt 则添加到开头
         messages = self._build_messages(prompt, system_prompt)

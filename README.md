@@ -114,6 +114,8 @@ results_path: results
 figures_path: figures
 ```
 
+Optional: set `llm.reasoning_effort` (for example, `xhigh`) only if the prediction endpoint supports that value. Omit it or use `null` to send no effort field. The direct protocol disables thinking. A requested level does not establish equivalent compute across providers. This option does not configure rubric judges or agents.
+
 Use a different `model_name` for each evaluated model: it determines the result directory. The checked-in configuration limits evaluation to 40 samples per dataset; set `max_samples: 0` for a full run. Subsampling uses a fixed seed.
 
 The selected protocol controls temperature, token limits, thinking, system instructions, answer extraction, and the number of samples. Keep connection settings in `llm`; see [protocol details](docs/protocols.md) for the sampling presets.

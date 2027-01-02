@@ -134,6 +134,8 @@ results_path: results        # 预测/判分结果根目录
 figures_path: figures        # visualize 阶段出图根目录
 ```
 
+可选的 `llm.reasoning_effort` 只传给被测模型。请按接口支持的取值设置，例如 `xhigh`。省略或设为 `null` 时不发送该字段。direct 协议关闭思考，不能指定正向推理档位。请求档位不能证明不同服务的实际推理预算相同。此选项不配置裁判或智能体。
+
 > **关键点**
 > - `model_name` 决定结果存哪个目录，不同模型必须用不同名称。
 > - **温度 / max_tokens / 是否思考 / 重复次数（= 协议的 n_samples）全部由 `protocol` 决定**，`llm` 段只保留连接信息，避免手动设错。各协议的参数与 prompt 详见 [docs/protocols.md](docs/protocols.md)。
