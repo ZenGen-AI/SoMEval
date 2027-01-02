@@ -225,6 +225,7 @@ def extract_record_choice(record: Dict[str, Any], content: str, default: str = "
             record.get("options") or {},
             multiple=record["prompt_type"] == "mcq_multi",
             allow_text=(record.get("meta") or {}).get("qtype") == "Q3",
+            prefer_first=record.get("protocol") == "direct",
         )
     return extract_prediction_from_text(record["prompt_type"], content, extractor)
 

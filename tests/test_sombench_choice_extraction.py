@@ -18,6 +18,14 @@ MANY = {k: "选项" + k for k in "ABCDE"}
 @pytest.mark.parametrize("text", [
     "<boxed>A</boxed>", r"\boxed{\text{A}}", r"\(\boxed{\mathrm{A}}\)",
     "分析过程\n最终答案：Ａ。", r"\box{a}", r"\boxed{A}", "A", "\\boxed{\nA\n}",
+    "\\boxed{\n\\text{A}\n}",
+    "**答案**：\\boxed{A}", "因此应选择：\\boxed{A}", "陈述不成立，答案为 \\boxed{A}",
+    "因此该陈述不成立：\\boxed{A}", "综上所述，答案为 \\boxed{A}。",
+    "因此，正确答案为 \\boxed{A}。", "故本题应选 \\boxed{A}。",
+    "Therefore, the final answer is \\boxed{A}.", "The answer is \\boxed{A}.",
+    "> \\boxed{A}", "### ✅ 正确答案：\\boxed{A}", "---\\boxed{A}",
+    "\\boxed{A}\n---", "\\boxed{A}（否）",
+    "\\boxed{A}\n\n逐项来看：\n- A 正确。\n- B 错误。",
 ])
 def test_single(text):
     assert extract_choices(text, OPTIONS, multiple=False) == "A"
@@ -26,6 +34,9 @@ def test_single(text):
 @pytest.mark.parametrize("text", [
     r"\boxed{\text{E、A}}", "<boxed>A,E</boxed>", r"\boxed{EA}", "答案：Ｅ，Ａ",
     r"\boxed{A}、\boxed{E}", "a, e, a", "<boxed>A,\nE</boxed>",
+    "\\boxed{\n\\text{A、E}\n}", r"\boxed{A与E}", r"\boxed{A/E}", r"\boxed{A以及E}",
+    "So, \\boxed{A,E}.", "因此正确选项是 \\boxed{A,E}。",
+    "\\boxed{AE}\n\n综上，A、E 均成立，B/C/D 不成立。",
 ])
 def test_choose_all(text):
     assert extract_choices(text, MANY, multiple=True) == ["A", "E"]
@@ -33,11 +44,29 @@ def test_choose_all(text):
 
 @pytest.mark.parametrize("text", [
     "I cannot answer", "BAD", "我排除 B", "答案是 A 或 B", r"\boxed{D}", r"\boxed{A,B}",
-    r"\boxed{A} 或 \boxed{B}", r"\boxed{A} 是", "A\n<boxed>C</boxed>", r"\boxed{A",
-    "A\nI decline.", "<boxed>A</boxed> or B", r"\boxed{A} \boxed{C}",
+    r"\boxed{A} 或 \boxed{B}", r"\boxed{A} 是", r"\boxed{A}（是）", "A\n<boxed>C</boxed>",
+    r"\boxed{A", "A\nI decline.", "<boxed>A</boxed>\nI decline.", "<boxed>A</boxed> or B",
+    r"\boxed{A} \boxed{C}", r"排除 \boxed{A}", r"不选 \boxed{A}", r"not \boxed{A}",
+    r"\boxed{\varnothing}",
+    # Truncated mid-thought chain with draft boxes must stay extraction_failed.
+    "我们需要回答单选题。\nIf only A, final \\boxed{A}.\nNow, between B and C, the story",
+    "\\boxed{A}\n解释完毕。\n最终答案：C",
 ])
 def test_invalid_or_ambiguous_answer_is_not_a_guess(text):
     assert extract_choices(text, OPTIONS, multiple=False, allow_text=True) is None
+
+
+def test_direct_protocol_prefers_first_box():
+    text = "\\boxed{A}\n\n解释：根据故事，正确答案是 A。\n补充：也可对比 \\boxed{B}"
+    assert extract_choices(text, OPTIONS, multiple=False, prefer_first=True) == "A"
+    assert extract_choices(text, OPTIONS, multiple=False, prefer_first=False) == "B"
+    record = dict(
+        sample_id="d1", repeat=0, prompt_type="mcq_single", protocol="direct",
+        extractor="option_aware", options=OPTIONS, correct_letters=["A"],
+        meta={"qtype": "Q1", "lang": "zh"}, pred={"content": text},
+    )
+    assert rule_judge_mcq(record)["extracted"] == "A"
+    assert rule_judge_mcq(record)["is_correct"] is True
 
 
 def test_option_text_requires_unique_mapping():
