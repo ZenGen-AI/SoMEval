@@ -14,7 +14,7 @@ from collections import Counter, OrderedDict
 from typing import Any, Dict, List, Optional
 
 from .judge import backfill_meta, judge_repeat
-from .prompts import extract_prediction_from_text
+from .prompts import extract_record_choice
 from .storage import pred_content
 
 
@@ -35,8 +35,7 @@ def _vote_single(group: List[Dict[str, Any]], rep: Dict[str, Any]) -> Dict[str, 
         if content in (None, ""):
             letters.append(None)
             continue
-        extractor = record.get("extractor", "cot")
-        letters.append(extract_prediction_from_text("mcq_single", str(content), extractor))
+        letters.append(extract_record_choice(record, str(content), default="cot"))
 
     voted = majority_vote_letter(letters)
     if voted is None:
@@ -59,8 +58,7 @@ def _vote_multi(group: List[Dict[str, Any]], rep: Dict[str, Any]) -> Dict[str, A
         content = pred_content(record)
         if content in (None, ""):
             continue
-        extractor = record.get("extractor", "cot")
-        extracted = extract_prediction_from_text("mcq_multi", str(content), extractor)
+        extracted = extract_record_choice(record, str(content), default="cot")
         if not extracted:
             continue
         valid += 1

@@ -115,6 +115,10 @@ def predict_records(
                 "protocol": protocol,
                 "extractor": extractor,
             }
+            # Persist the extraction policy so regrading older files remains reproducible.
+            if (dataset_name == "SoMBench" and extractor in ("cot", "direct")
+                    and option_map and sample["meta"].get("qtype") in ("Q1", "Q2", "Q3")):
+                payload["extractor"] = "option_aware"
             repeat_payloads.append(payload)
             grouped_prompts[current_prompt_type].append(prompt)
             grouped_system[current_prompt_type].append(system_prompt)

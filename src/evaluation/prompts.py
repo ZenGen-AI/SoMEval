@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from src.llm.client import LLMResponse
 
+from .choice_extraction import extract_choices
 from .lang import get_sample_lang
 from .protocols import extract_cot, extract_direct
 from .types import AnswerBlock, PromptType, StandardizedSample
@@ -213,6 +214,20 @@ def extract_prediction_value(
     if response is None or response.content is None:
         return None
     return extract_prediction_from_text(current_prompt_type, str(response.content), extractor)
+
+
+def extract_record_choice(record: Dict[str, Any], content: str, default: str = "legacy") -> Any:
+    """Keep per-repeat grading, voting and diagnostic output on the same policy."""
+    extractor = record.get("extractor", default)
+    if extractor == "option_aware":
+        return extract_choices(
+            content,
+            record.get("options") or {},
+            multiple=record["prompt_type"] == "mcq_multi",
+            allow_text=(record.get("meta") or {}).get("qtype") == "Q3",
+            prefer_first=record.get("protocol") == "direct",
+        )
+    return extract_prediction_from_text(record["prompt_type"], content, extractor)
 
 
 def extract_prediction_from_text(
