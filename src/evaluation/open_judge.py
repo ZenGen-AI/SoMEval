@@ -120,7 +120,7 @@ _DEFAULT_F1_THRESHOLD = 0.5
 _DEFAULT_RUBRIC_THRESHOLD = RUBRIC_JUDGE_PRESETS[DEFAULT_RUBRIC_JUDGE_VERSION]["threshold"]
 _DEFAULT_RUBRIC_MAX_SCORE = 10
 
-# open(Q4)答案长度上限:生成 prompt 约束 ≤2000 字符,rubric 判分时同步截断到前 2000 字符。
+# Default and upper bound for rubric inputs, including historical records.
 _OPEN_ANSWER_MAX_CHARS = 2000
 
 
@@ -640,9 +640,11 @@ def _build_rubric_prompt(record: Dict[str, Any], rubric: Dict[str, Any]) -> str:
 
     max_score = rubric.get("max_score", _DEFAULT_RUBRIC_MAX_SCORE)
     reference = "\n".join(record.get("correct_answers") or [])
-    # 生成 prompt 已约束答案 ≤2000 字符；判分侧同样把被测答案截断到前 2000 字符，
-    # 既与生成约束对齐，也避免个别超长输出撑爆 judge 上下文。
-    model_output = (pred_content(record) or "")[:_OPEN_ANSWER_MAX_CHARS]
+    # Only trim the judge's view. Old predictions have no per-question limit.
+    limit = (record.get("meta") or {}).get("rubric_answer_max_chars")
+    if type(limit) is not int or not 0 < limit <= _OPEN_ANSWER_MAX_CHARS:
+        limit = _OPEN_ANSWER_MAX_CHARS
+    model_output = (pred_content(record) or "")[:limit]
     story = (record.get("story") or "").strip()
     story_block = f"【故事背景】\n{story}\n\n" if story else ""
     return (

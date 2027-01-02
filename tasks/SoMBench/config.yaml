@@ -1,6 +1,9 @@
 dataset: SoMBench
 path: SoMBench/test
 
+# 新预测按 meta.qtype 处理。Q2 一律为不定项并比较完整选项集合。
+# 中文 Q4 仅在送评时按题干字数上限截取，完整回答仍保存在 prediction.jsonl。
+# 旧预测沿用已保存的题型。缺少 rubric_answer_max_chars 时仍按 2000 字符送评。
 # open 题(Q4)判分模式：rubric —— 数据集自带 rubric prompt + judge model 打总分。
 # 可选 f1 | llm_simple | rubric，详见 src/evaluation/open_judge.py。
 open_judge: rubric

@@ -59,7 +59,7 @@ def predict_records(
             # grouped 多问样本由 prepare_samples 预先打包好选项(meta.sub_questions)，
             # 这里不再走 build_option_bundle；其余题型照旧按 answer 生成选项映射。
             override = (sample.get("meta") or {}).get("prompt_type_override")
-            if override:
+            if override == "mcq_grouped":
                 option_map, correct_letters, wrong_letters, shuffle_seed = None, [], [], 0
                 current_prompt_type = override
             else:
@@ -70,7 +70,8 @@ def predict_records(
                     repeat,
                     shuffle=use_shuffle,
                 )
-                current_prompt_type = prompt_type(sample["answer"])
+                # A task can require set scoring even when the key contains one letter.
+                current_prompt_type = override or prompt_type(sample["answer"])
             # 设了协议 / agent 模式:答题格式指令不进 body(协议走 system prompt，agent 走结构化字段)。
             prompt = builder(sample, option_map, include_instruction=include_instruction)
             if agent_mode:
