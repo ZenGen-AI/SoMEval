@@ -87,7 +87,7 @@ def run_answerability_on_df(
 
     n = len(df)
     if n == 0:
-        return pd.DataFrame(columns=["sample_id", "label", "reason", "answerable"])
+        return pd.DataFrame(columns=["sample_id", "label", "reason", "answerable", "answerability_api_error"])
 
     df = df.reset_index(drop=True)
     sample_ids: List[str] = []
@@ -97,22 +97,36 @@ def run_answerability_on_df(
         prompts.append(_build_prompt(row))
 
     responses = strong_client.batch_generate(prompts, desc=f"answerability[{dataset}]")
+    if len(responses) != n:
+        raise RuntimeError(
+            f"[answerability] {dataset} 返回数不匹配: expected={n}, got={len(responses)}"
+        )
 
     labels: List[Optional[str]] = []
     reasons: List[str] = []
     answerable: List[Optional[bool]] = []
+    api_error_flags: List[bool] = []
     for resp in responses:
-        text = resp.content if (resp is not None and resp.content is not None) else None
-        parsed = _parse_response(text)
+        if resp is None or resp.content is None:
+            parsed = {"label": None, "reason": "empty_response"}
+            is_tech_err = True
+        elif getattr(resp, "finish_reason", None) == "length":
+            parsed = {"label": None, "reason": "truncated"}
+            is_tech_err = True
+        else:
+            parsed = _parse_response(resp.content)
+            is_tech_err = False
         labels.append(parsed["label"])
         reasons.append(parsed["reason"])
         answerable.append(True if parsed["label"] == "answerable" else (None if parsed["label"] is None else False))
+        api_error_flags.append(is_tech_err)
 
     out = pd.DataFrame({
         "sample_id": sample_ids,
         "label": labels,
         "reason": reasons,
         "answerable": answerable,
+        "answerability_api_error": api_error_flags,
     })
 
     n_ok = sum(1 for a in answerable if a == True)  # noqa: E712

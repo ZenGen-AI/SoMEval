@@ -113,14 +113,16 @@ def _run_mcq_dimension(
     simple_client: ContentClient,
     build_prompt_fn,
     dim_name: str,
-) -> List[int]:
-    """对一个 MCQ 探测维度（no_story / no_question）跑 k 次，返回每条样本的 pass 计数。"""
+) -> Tuple[List[int], List[int]]:
+    """对一个 MCQ 探测维度（no_story / no_question）跑 k 次，返回 (pass_counts, api_errors)。"""
     n = len(samples)
     pass_counts = [0] * n
+    api_errors = [0] * n
 
     for trial in range(k):
         prompts: List[str] = []
         per_row_correct_letters: List[List[str]] = []
+        per_row_option_maps: List[Dict[str, str]] = []
         per_row_skip: List[bool] = []
 
         for i, sample in enumerate(samples):
@@ -128,6 +130,7 @@ def _run_mcq_dimension(
                 # 没有 wrong_answers 的样本不是 MCQ，跳过该维度（保留 pass=0 不会触发 shortcut）
                 prompts.append("")
                 per_row_correct_letters.append([])
+                per_row_option_maps.append({})
                 per_row_skip.append(True)
                 continue
             option_map, c_letters, _w, _seed = build_option_bundle(
@@ -135,6 +138,7 @@ def _run_mcq_dimension(
             )
             prompts.append(build_prompt_fn(sample, option_map, prompt_types[i]))
             per_row_correct_letters.append(list(c_letters))
+            per_row_option_maps.append(option_map)
             per_row_skip.append(False)
 
         # batch_generate 不能传空 prompt 给 API；空 prompt 占位的样本要从批里剔除
@@ -145,11 +149,24 @@ def _run_mcq_dimension(
         responses = simple_client.batch_generate(
             active_prompts, desc=f"shortcut[{dataset}]/{dim_name} trial {trial + 1}/{k}"
         )
+        if len(responses) != len(active_indices):
+            raise RuntimeError(
+                f"[shortcut/{dim_name}] {dataset} trial {trial + 1}/{k} 返回数不匹配: "
+                f"expected={len(active_indices)}, got={len(responses)}"
+            )
         for active_idx, resp in zip(active_indices, responses):
-            if is_correct_mcq(prompt_types[active_idx], resp, per_row_correct_letters[active_idx]):
+            if resp is None or resp.content is None or getattr(resp, "finish_reason", None) == "length":
+                api_errors[active_idx] += 1
+                continue
+            if is_correct_mcq(
+                prompt_types[active_idx],
+                resp,
+                per_row_correct_letters[active_idx],
+                options=per_row_option_maps[active_idx],
+            ):
                 pass_counts[active_idx] += 1
 
-    return pass_counts
+    return pass_counts, api_errors
 
 
 def _run_no_options_dimension(
@@ -160,22 +177,38 @@ def _run_no_options_dimension(
     simple_client: ContentClient,
     judge_client=None,
     open_f1_threshold: float = DEFAULT_OPEN_F1_THRESHOLD,
-) -> List[int]:
-    """no_options 维度：每条样本 k 次 open QA，F1 判对错，返回 pass 计数。
+    prompt_types: Optional[List[str]] = None,
+) -> Tuple[List[int], List[int]]:
+    """no_options 维度：对 MCQ 样本去掉选项后做 k 次 open QA，F1 判对错，返回 (pass_counts, api_errors)。
 
-    判分用 F1（is_correct_open，复用 eval 侧 open_judge.max_f1，中文按字/英文按词），
-    与 passk 的 open 判分同款，不再消耗 judge model API。judge_client 仅为
-    向后兼容保留，不再使用。
+    open 题原本就无选项，跳过 no_options 探测（记为 pass=k，不会误触发选项排除型 shortcut）。
     """
     n = len(samples)
+    active_indices = [
+        i for i in range(n)
+        if (prompt_types[i] != "open" if prompt_types is not None else bool(samples[i]["answer"]["wrong_answers"]))
+    ]
+    active_set = set(active_indices)
+    # open 题默认记为 k（不适用 no_options 探测）
+    pass_counts = [0 if i in active_set else k for i in range(n)]
+    api_errors = [0] * n
+    if not active_indices:
+        return pass_counts, api_errors
 
-    pass_counts = [0] * n
     for trial in range(k):
-        prompts = [build_no_options_prompt(s) for s in samples]
+        prompts = [build_no_options_prompt(samples[i]) for i in active_indices]
         responses = simple_client.batch_generate(
             prompts, desc=f"shortcut[{dataset}]/no_options trial {trial + 1}/{k}"
         )
-        for i, resp in enumerate(responses):
+        if len(responses) != len(active_indices):
+            raise RuntimeError(
+                f"[shortcut/no_options] {dataset} trial {trial + 1}/{k} 返回数不匹配: "
+                f"expected={len(active_indices)}, got={len(responses)}"
+            )
+        for i, resp in zip(active_indices, responses):
+            if resp is None or resp.content is None or getattr(resp, "finish_reason", None) == "length":
+                api_errors[i] += 1
+                continue
             if is_correct_open(
                 resp,
                 samples[i]["answer"]["correct_answers"],
@@ -183,7 +216,7 @@ def _run_no_options_dimension(
                 threshold=open_f1_threshold,
             ):
                 pass_counts[i] += 1
-    return pass_counts
+    return pass_counts, api_errors
 
 
 def run_shortcut_on_df(
@@ -222,7 +255,8 @@ def run_shortcut_on_df(
     n = len(df)
     if n == 0:
         return pd.DataFrame(columns=[
-            "sample_id", "no_story_pass", "no_question_pass", "no_options_pass", "is_shortcut",
+            "sample_id", "no_story_pass", "no_question_pass", "no_options_pass",
+            "is_shortcut", "shortcut_api_error",
         ])
 
     df = df.reset_index(drop=True)
@@ -236,20 +270,20 @@ def run_shortcut_on_df(
         prompt_types.append(compute_prompt_type(sample["answer"]))
 
     # 三个维度独立跑
-    no_story_pass = (
+    no_story_pass, no_story_err = (
         _run_mcq_dimension(samples, sample_ids, prompt_types, dataset, k, simple_client,
                            build_no_story_prompt, "no_story")
-        if "no_story" in dimensions else [0] * n
+        if "no_story" in dimensions else ([0] * n, [0] * n)
     )
-    no_question_pass = (
+    no_question_pass, no_question_err = (
         _run_mcq_dimension(samples, sample_ids, prompt_types, dataset, k, simple_client,
                            build_no_question_prompt, "no_question")
-        if "no_question" in dimensions else [0] * n
+        if "no_question" in dimensions else ([0] * n, [0] * n)
     )
-    no_options_pass = (
+    no_options_pass, no_options_err = (
         _run_no_options_dimension(samples, sample_ids, dataset, k, simple_client, judge_client,
-                                  open_f1_threshold=open_f1_threshold)
-        if "no_options" in dimensions else [k] * n  # 该维度没启用 → 默认"全过"，不会反向触发 shortcut
+                                  open_f1_threshold=open_f1_threshold, prompt_types=prompt_types)
+        if "no_options" in dimensions else ([k] * n, [0] * n)  # 该维度没启用 → 默认"全过"，不会反向触发 shortcut
     )
 
     # 阈值合并
@@ -262,15 +296,23 @@ def run_shortcut_on_df(
     else:
         raise ValueError(f"unknown threshold: {threshold}")
 
+    shortcut_api_error: List[bool] = [
+        (no_story_err[i] > 0 or no_question_err[i] > 0 or no_options_err[i] > 0)
+        for i in range(n)
+    ]
     is_shortcut: List[bool] = []
     for i in range(n):
+        if shortcut_api_error[i]:
+            # 探测期间出现 API 故障时不触发反向 no_options shortcut，交由上游归类为 api_error
+            is_shortcut.append(False)
+            continue
         cond = False
         if "no_story" in dimensions and no_story_pass[i] >= thr:
             cond = True
         if "no_question" in dimensions and no_question_pass[i] >= thr:
             cond = True
-        if "no_options" in dimensions and no_options_pass[i] < thr:
-            # 反向：该答对却答不对 = shortcut
+        if "no_options" in dimensions and prompt_types[i] != "open" and no_options_pass[i] < thr:
+            # 反向：该答对却答不对 = shortcut（仅适用于有选项的 MCQ）
             cond = True
         is_shortcut.append(cond)
 
@@ -280,11 +322,13 @@ def run_shortcut_on_df(
         "no_question_pass": no_question_pass,
         "no_options_pass": no_options_pass,
         "is_shortcut": is_shortcut,
+        "shortcut_api_error": shortcut_api_error,
     })
     n_sc = sum(1 for s in is_shortcut if s)
+    n_err = sum(1 for e in shortcut_api_error if e)
     logger.info(
         f"[shortcut] {dataset} n={n} k={k} threshold={threshold}({thr}) "
-        f"shortcut={n_sc} medium={n - n_sc}"
+        f"shortcut={n_sc} api_error={n_err} medium={n - n_sc - n_err}"
     )
     return out
 

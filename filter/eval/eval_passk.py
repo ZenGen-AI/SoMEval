@@ -39,9 +39,13 @@ logger = logging.getLogger(__name__)
 _BUCKET_ALL_PASSED = "all_passed"
 _BUCKET_PARTIAL = "partial"
 _BUCKET_ALL_FAILED = "all_failed"
+_BUCKET_API_ERROR = "api_error"
 
 
-def _bucket_of(pass_at_k: int, k: int) -> str:
+def _bucket_of(pass_at_k: int, k: int, api_errors: int = 0) -> str:
+    # 任意 trial 发生 API 失败意味着有效 trial 数不足 k，不能落入 all_failed/partial 污染后续分桶。
+    if k > 0 and api_errors > 0:
+        return _BUCKET_API_ERROR
     if pass_at_k >= k:
         return _BUCKET_ALL_PASSED
     if pass_at_k <= 0:
@@ -74,7 +78,7 @@ def run_passk_on_df(
 
     n = len(df)
     if n == 0:
-        return pd.DataFrame(columns=["sample_id", "prompt_type", "correct_letters", "pass_at_k", "bucket"])
+        return pd.DataFrame(columns=["sample_id", "prompt_type", "correct_letters", "pass_at_k", "api_errors", "bucket"])
 
     samples: List[Dict[str, Any]] = []
     sample_ids: List[str] = []
@@ -89,16 +93,19 @@ def run_passk_on_df(
         prompt_types.append(compute_prompt_type(sample["answer"]))
 
     pass_counts = [0] * n
+    api_error_counts = [0] * n
 
     for trial in range(k):
         prompts: List[str] = []
         per_row_correct_letters: List[List[str]] = []
+        per_row_option_maps: List[Dict[str, str]] = []
         for i, sample in enumerate(samples):
             option_map, c_letters, _w_letters, _seed = build_option_bundle(
                 dataset, sample_ids[i], sample["answer"], trial
             )
             prompts.append(build_prompt(sample, option_map))
             per_row_correct_letters.append(list(c_letters))
+            per_row_option_maps.append(option_map)
 
         if trial == 0:
             correct_letters_per_row = per_row_correct_letters
@@ -106,8 +113,15 @@ def run_passk_on_df(
         responses = simple_client.batch_generate(
             prompts, desc=f"passk[{dataset}] trial {trial + 1}/{k}"
         )
+        if len(responses) != n:
+            raise RuntimeError(
+                f"[passk] {dataset} trial {trial + 1}/{k} 返回数不匹配: expected={n}, got={len(responses)}"
+            )
 
         for i, resp in enumerate(responses):
+            if resp is None or resp.content is None or getattr(resp, "finish_reason", None) == "length":
+                api_error_counts[i] += 1
+                continue
             if prompt_types[i] == "open":
                 # open 题无选项字母，按 F1 判分（模型输出 vs correct_answers 文本）。
                 ok = is_correct_open(
@@ -118,17 +132,23 @@ def run_passk_on_df(
                 )
             else:
                 target_letters = per_row_correct_letters[i] or correct_letters_per_row[i]
-                ok = is_correct_mcq(prompt_types[i], resp, target_letters)
+                ok = is_correct_mcq(
+                    prompt_types[i],
+                    resp,
+                    target_letters,
+                    options=per_row_option_maps[i],
+                )
             if ok:
                 pass_counts[i] += 1
 
-    buckets = [_bucket_of(pc, k) for pc in pass_counts]
+    buckets = [_bucket_of(pc, k, err) for pc, err in zip(pass_counts, api_error_counts)]
 
     out = pd.DataFrame({
         "sample_id": sample_ids,
         "prompt_type": prompt_types,
         "correct_letters": correct_letters_per_row,
         "pass_at_k": pass_counts,
+        "api_errors": api_error_counts,
         "bucket": buckets,
     })
     counts = out["bucket"].value_counts().to_dict()
@@ -136,7 +156,8 @@ def run_passk_on_df(
         f"[passk] {dataset} n={n} k={k} buckets="
         f"all_passed={counts.get(_BUCKET_ALL_PASSED, 0)}, "
         f"partial={counts.get(_BUCKET_PARTIAL, 0)}, "
-        f"all_failed={counts.get(_BUCKET_ALL_FAILED, 0)}"
+        f"all_failed={counts.get(_BUCKET_ALL_FAILED, 0)}, "
+        f"api_error={counts.get(_BUCKET_API_ERROR, 0)}"
     )
     return out
 
@@ -151,4 +172,5 @@ __all__ = [
     "_BUCKET_ALL_PASSED",
     "_BUCKET_PARTIAL",
     "_BUCKET_ALL_FAILED",
+    "_BUCKET_API_ERROR",
 ]

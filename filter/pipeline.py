@@ -30,8 +30,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -45,6 +47,7 @@ from filter.base import (
 from filter.eval import (
     _BUCKET_ALL_FAILED,
     _BUCKET_ALL_PASSED,
+    _BUCKET_API_ERROR,
     _BUCKET_PARTIAL,
     run_answerability_on_df,
     run_passk_on_df,
@@ -57,8 +60,19 @@ from filter.repair import (
     repair_samples,
     write_repaired_parquet,
 )
+from filter.utils import resolve_sample_id
 
 logger = logging.getLogger(__name__)
+
+_ITER_CACHE_FILES = (
+    "passk.parquet",
+    "answerability.parquet",
+    "shortcut.parquet",
+    "labels.parquet",
+    "repaired.parquet",
+    "summary.json",
+)
+_ITER_META_FILE = "iter_meta.json"
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -81,6 +95,7 @@ _LABEL_HARD = "hard"
 _LABEL_MEDIUM = "medium"
 _LABEL_SHORTCUT = "shortcut"
 _LABEL_BAD = "bad"
+_LABEL_API_ERROR = "api_error"
 _LABEL_UNFIXABLE = "unfixable"
 _KEEP_LABELS = {_LABEL_HARD, _LABEL_MEDIUM}
 
@@ -202,10 +217,23 @@ def load_split_df(
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def _assign_one(bucket: str, answerable: Optional[bool], is_shortcut: Optional[bool]) -> Tuple[str, Optional[str]]:
+def _assign_one(
+    bucket: str,
+    answerable: Optional[bool],
+    is_shortcut: Optional[bool],
+    shortcut_api_error: bool = False,
+    answerability_api_error: bool = False,
+) -> Tuple[str, Optional[str]]:
     """单条样本的决策树规则 → (label, repair_type)。"""
+    if bucket == _BUCKET_API_ERROR:
+        # API/截断失败不进入 hard/unanswerable，避免服务端或长度故障污染训练集
+        return _LABEL_API_ERROR, None
+
     if bucket == _BUCKET_ALL_PASSED:
         return _LABEL_EASY, "easy"
+
+    if answerability_api_error:
+        return _LABEL_API_ERROR, None
 
     if bucket == _BUCKET_ALL_FAILED:
         if answerable == True:  # noqa: E712
@@ -216,22 +244,199 @@ def _assign_one(bucket: str, answerable: Optional[bool], is_shortcut: Optional[b
     # bucket == partial
     if answerable != True:  # noqa: E712
         return _LABEL_BAD, "unanswerable"
+    if shortcut_api_error:
+        return _LABEL_API_ERROR, None
     if is_shortcut == True:  # noqa: E712
         return _LABEL_SHORTCUT, "shortcut"
     return _LABEL_MEDIUM, None
 
 
+def _has_explicit_meta_id(row: Any) -> bool:
+    meta = row.get("meta")
+    if not isinstance(meta, dict):
+        return False
+    sid = meta.get("id")
+    if sid is None or isinstance(sid, bool):
+        return False
+    return bool(str(sid).strip())
+
+
 def _derive_sample_ids(input_df: pd.DataFrame) -> List[str]:
-    """从 input_df 的 meta.id 抽 sample_id（缺失时回退 row_{idx}）。
+    """从 input_df 的 meta.id 抽 sample_id（保留整型 0；缺失时回退 row_{idx}）。
 
     供 assign_labels 和 pass@k 关闭时的占位 passk_df 复用，保证两边 sample_id 完全一致。
     """
     ids: List[str] = []
     for idx, row in input_df.reset_index(drop=True).iterrows():
-        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
-        sid = meta.get("id") if isinstance(meta, dict) else None
-        ids.append(str(sid) if sid else f"row_{idx}")
+        ids.append(resolve_sample_id(row, idx))
     return ids
+
+
+def _clients_fingerprint_meta(clients: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    if not isinstance(clients, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for role in ("simple", "strong", "judge", "repair"):
+        cli = clients.get(role)
+        if cli is not None:
+            out[role] = str(getattr(cli, "model", None) or getattr(cli, "model_name", None) or "")
+    return out
+
+
+def _compute_iter_fingerprint(
+    dataset: str,
+    iter_n: int,
+    input_df: pd.DataFrame,
+    *,
+    pass_k: int,
+    shortcut_k: int,
+    passk_enabled: bool,
+    answerability_enabled: bool,
+    shortcut_enabled: bool,
+    repair_enabled: bool,
+    open_f1_threshold: float,
+    clients: Optional[Dict[str, Any]] = None,
+) -> str:
+    """计算单轮输入样本顺序 + 内容 + meta + 模型 + 配置指纹，防止重排/换模型/改 meta 误复用缓存。"""
+    h = hashlib.sha256()
+    header = {
+        "schema_v": 3,
+        "dataset": dataset,
+        "iter": int(iter_n),
+        "pass_k": int(pass_k),
+        "shortcut_k": int(shortcut_k),
+        "passk_enabled": bool(passk_enabled),
+        "answerability_enabled": bool(answerability_enabled),
+        "shortcut_enabled": bool(shortcut_enabled),
+        "repair_enabled": bool(repair_enabled),
+        "open_f1_threshold": float(open_f1_threshold),
+        "models": _clients_fingerprint_meta(clients),
+        "rows": int(len(input_df)),
+    }
+    h.update(json.dumps(header, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    for idx, row in input_df.reset_index(drop=True).iterrows():
+        raw_meta = row.get("meta")
+        row_obj = {
+            "sid": resolve_sample_id(row, idx),
+            "story": str(row.get("story", "") or ""),
+            "question": str(row.get("question", "") or ""),
+            "answer": row.get("answer", {}),
+            "meta": raw_meta if isinstance(raw_meta, dict) else {},
+        }
+        h.update(b"\n")
+        h.update(json.dumps(row_obj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _is_iter_cache_compatible(out_dir: Path, expected_fingerprint: str, expected_rows: int) -> bool:
+    """校验 eval_iterN 缓存的指纹及关键列（__row_idx 唯一性、覆盖范围与行数），不兼容则拒绝复用。"""
+    meta_path = out_dir / _ITER_META_FILE
+    if not meta_path.exists():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if meta.get("fingerprint") != expected_fingerprint or meta.get("rows") != expected_rows:
+        return False
+
+    # 额外检查已落盘 parquet 是否含唯一且合法范围的 __row_idx 及行数一致，阻断旧缓存错位
+    for fname, must_equal_rows in (
+        ("passk.parquet", True),
+        ("answerability.parquet", False),
+        ("shortcut.parquet", False),
+    ):
+        p = out_dir / fname
+        if not p.exists():
+            continue
+        try:
+            cached = pd.read_parquet(p)
+        except Exception:
+            return False
+        if "__row_idx" not in cached.columns:
+            return False
+        if must_equal_rows and len(cached) != expected_rows:
+            return False
+        if not cached.empty:
+            idxs = cached["__row_idx"].tolist()
+            clean_idxs: List[int] = []
+            for x in idxs:
+                if isinstance(x, bool):
+                    return False
+                if isinstance(x, int):
+                    iv = x
+                elif hasattr(x, "item") and isinstance(x.item(), int) and not isinstance(x.item(), bool):
+                    iv = int(x.item())
+                else:
+                    return False
+                if iv < 0 or iv >= expected_rows:
+                    return False
+                clean_idxs.append(iv)
+            if len(set(clean_idxs)) != len(clean_idxs):
+                return False
+            if must_equal_rows and set(clean_idxs) != set(range(expected_rows)):
+                return False
+
+    labels_path = out_dir / "labels.parquet"
+    if labels_path.exists():
+        try:
+            lbl = pd.read_parquet(labels_path)
+            if len(lbl) != expected_rows:
+                return False
+        except Exception:
+            return False
+
+    return True
+
+
+def _validate_or_reset_iter_cache(
+    out_dir: Path,
+    expected_fingerprint: str,
+    expected_rows: int,
+    iter_n: int,
+) -> None:
+    """如目录中已有任何缓存文件但不兼容/指纹变化，则全部清理并重写 iter_meta.json。"""
+    has_any_cache = any((out_dir / fname).exists() for fname in _ITER_CACHE_FILES) or (out_dir / _ITER_META_FILE).exists()
+    if has_any_cache and not _is_iter_cache_compatible(out_dir, expected_fingerprint, expected_rows):
+        logger.warning(
+            f"[iter{iter_n}] 缓存指纹不匹配或存在无 __row_idx 的旧版不兼容缓存，清理重算: {out_dir}"
+        )
+        for fname in (*_ITER_CACHE_FILES, _ITER_META_FILE):
+            p = out_dir / fname
+            if p.exists():
+                p.unlink()
+    _write_json(
+        {"fingerprint": expected_fingerprint, "rows": expected_rows, "iter": iter_n},
+        out_dir / _ITER_META_FILE,
+    )
+
+
+def _compute_split_fingerprint(
+    split_file: Path,
+    max_iter: int,
+    config: Dict[str, Any],
+    clients: Optional[Dict[str, Any]] = None,
+) -> str:
+    """计算 split 级指纹（输入文件字节摘要 + 有效模型名 + 关键运行参数）。"""
+    h = hashlib.sha256()
+    if split_file.exists():
+        h.update(split_file.read_bytes())
+    cfg_payload = {
+        "schema_v": 3,
+        "max_iter": int(max_iter),
+        "pass_k": int(config.get("pass_k", _PASS_K)),
+        "shortcut_k": int(config.get("shortcut_k", _PASS_K)),
+        "passk_enabled": bool(config.get("passk_enabled", _PASSK_ENABLED_DEFAULT)),
+        "answerability_enabled": bool(config.get("answerability_enabled", _ANSWERABILITY_ENABLED_DEFAULT)),
+        "shortcut_enabled": bool(config.get("shortcut_enabled", _SHORTCUT_ENABLED)),
+        "repair_enabled": bool(config.get("repair_enabled", True)),
+        "open_f1_threshold": float(config.get("open_f1_threshold", _OPEN_F1_THRESHOLD)),
+        "sampling_enabled": bool(config.get("sampling_enabled", False)),
+        "max_samples": int(config.get("max_samples", 100)),
+        "models": _clients_fingerprint_meta(clients),
+    }
+    h.update(json.dumps(cfg_payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    return h.hexdigest()
 
 
 def assign_labels(
@@ -254,33 +459,28 @@ def assign_labels(
                      answerability_reason, no_story_pass, no_question_pass,
                      no_options_pass, is_shortcut, label, repair_type, iter
     """
-    # 从 input_df 抽 sample_id 顺序作为基准
-    base = pd.DataFrame({"sample_id": _derive_sample_ids(input_df)})
-
-    # 检查 sample_id 是否有重复
-    if base["sample_id"].duplicated().any():
-        dup_count = base["sample_id"].duplicated().sum()
-        logger.warning(f"[assign_labels] 检测到 {dup_count} 个重复的 sample_id，将使用位置索引")
-        # 使用位置索引而非 sample_id merge
-        base["__idx"] = range(len(base))
-        passk_df = passk_df.copy()
-        passk_df["__idx"] = range(len(passk_df))
-        ans_df = ans_df.copy() if not ans_df.empty else ans_df
-        if not ans_df.empty:
-            ans_df["__idx"] = range(len(ans_df))
-        shortcut_df = shortcut_df.copy() if not shortcut_df.empty else shortcut_df
-        if not shortcut_df.empty:
-            shortcut_df["__idx"] = range(len(shortcut_df))
-        merge_key = "__idx"
-    else:
-        merge_key = "sample_id"
+    # 从 input_df 抽 sample_id 顺序作为基准，同时保留稳定位置键 __row_idx 防止重复/缺失 ID 错位。
+    reset_input = input_df.reset_index(drop=True)
+    base = pd.DataFrame({
+        "sample_id": _derive_sample_ids(reset_input),
+        "__row_idx": list(range(len(reset_input))),
+    })
+    has_dup_ids = bool(base["sample_id"].duplicated().any())
+    has_synthetic_ids = any(not _has_explicit_meta_id(row) for _, row in reset_input.iterrows())
 
     # passk: sample_id, prompt_type, correct_letters, pass_at_k, bucket
     if not passk_df.empty:
-        if merge_key == "__idx":
+        if "__row_idx" in passk_df.columns:
             base = base.merge(
-                passk_df[["__idx", "pass_at_k", "bucket"]],
-                on="__idx", how="left",
+                passk_df[["__row_idx", "pass_at_k", "bucket"]],
+                on="__row_idx", how="left",
+            )
+        elif has_dup_ids and len(passk_df) == len(base):
+            passk_indexed = passk_df.copy()
+            passk_indexed["__row_idx"] = list(range(len(passk_indexed)))
+            base = base.merge(
+                passk_indexed[["__row_idx", "pass_at_k", "bucket"]],
+                on="__row_idx", how="left",
             )
         else:
             base = base.merge(
@@ -291,50 +491,81 @@ def assign_labels(
         base["pass_at_k"] = pd.NA
         base["bucket"] = pd.NA
 
-    # answerability: sample_id, label, reason, answerable
+    # answerability: sample_id, label, reason, answerable[, answerability_api_error]
     if not ans_df.empty:
         ans_renamed = ans_df.rename(columns={
             "label": "answerability_label",
             "reason": "answerability_reason",
         })
-        if merge_key == "__idx":
+        ans_cols = ["answerability_label", "answerability_reason", "answerable"]
+        if "answerability_api_error" in ans_renamed.columns:
+            ans_cols.append("answerability_api_error")
+        if "__row_idx" in ans_renamed.columns:
             base = base.merge(
-                ans_renamed[["__idx", "answerability_label", "answerability_reason", "answerable"]],
-                on="__idx", how="left",
+                ans_renamed[["__row_idx", *ans_cols]],
+                on="__row_idx", how="left",
             )
-        else:
+        elif not has_dup_ids and not has_synthetic_ids:
             base = base.merge(
-                ans_renamed[["sample_id", "answerability_label", "answerability_reason", "answerable"]],
+                ans_renamed[["sample_id", *ans_cols]],
                 on="sample_id", how="left",
             )
+        elif len(ans_renamed) == len(base):
+            ans_indexed = ans_renamed.copy()
+            ans_indexed["__row_idx"] = list(range(len(ans_indexed)))
+            base = base.merge(
+                ans_indexed[["__row_idx", *ans_cols]],
+                on="__row_idx", how="left",
+            )
+        else:
+            raise ValueError(
+                "[assign_labels] ans_df 缺少 __row_idx 且 input_df 存在重复或缺失 meta.id，无法安全对齐子集"
+            )
+        if "answerability_api_error" not in base.columns:
+            base["answerability_api_error"] = False
     else:
         base["answerability_label"] = None
         base["answerability_reason"] = None
         base["answerable"] = None
+        base["answerability_api_error"] = False
 
-    # shortcut: sample_id, no_story_pass, no_question_pass, no_options_pass, is_shortcut
+    # shortcut: sample_id, no_story_pass, no_question_pass, no_options_pass, is_shortcut[, shortcut_api_error]
     if not shortcut_df.empty:
-        if merge_key == "__idx":
+        sc_cols = ["no_story_pass", "no_question_pass", "no_options_pass", "is_shortcut"]
+        if "shortcut_api_error" in shortcut_df.columns:
+            sc_cols.append("shortcut_api_error")
+        if "__row_idx" in shortcut_df.columns:
             base = base.merge(
-                shortcut_df[["__idx", "no_story_pass", "no_question_pass",
-                             "no_options_pass", "is_shortcut"]],
-                on="__idx", how="left",
+                shortcut_df[["__row_idx", *sc_cols]],
+                on="__row_idx", how="left",
             )
-        else:
+        elif not has_dup_ids and not has_synthetic_ids:
             base = base.merge(
-                shortcut_df[["sample_id", "no_story_pass", "no_question_pass",
-                             "no_options_pass", "is_shortcut"]],
+                shortcut_df[["sample_id", *sc_cols]],
                 on="sample_id", how="left",
             )
+        elif len(shortcut_df) == len(base):
+            sc_indexed = shortcut_df.copy()
+            sc_indexed["__row_idx"] = list(range(len(sc_indexed)))
+            base = base.merge(
+                sc_indexed[["__row_idx", *sc_cols]],
+                on="__row_idx", how="left",
+            )
+        else:
+            raise ValueError(
+                "[assign_labels] shortcut_df 缺少 __row_idx 且 input_df 存在重复或缺失 meta.id，无法安全对齐子集"
+            )
+        if "shortcut_api_error" not in base.columns:
+            base["shortcut_api_error"] = False
     else:
         base["no_story_pass"] = pd.NA
         base["no_question_pass"] = pd.NA
         base["no_options_pass"] = pd.NA
         base["is_shortcut"] = None
+        base["shortcut_api_error"] = False
 
-    # 清理临时索引列
-    if merge_key == "__idx":
-        base = base.drop(columns=["__idx"])
+    # 清理临时索引列，保持对外 labels.parquet 列契约不变
+    base = base.drop(columns=["__row_idx"])
 
     # 决策树打标
     labels: List[str] = []
@@ -343,13 +574,20 @@ def assign_labels(
         bucket = row.get("bucket")
         answerable = row.get("answerable")
         is_sc = row.get("is_shortcut")
+        sc_api_err_raw = row.get("shortcut_api_error")
+        ans_api_err_raw = row.get("answerability_api_error")
 
         # pandas NA / numpy array → Python scalar
         # 使用 == 而不是 is 来避免 numpy array 的布尔判断问题
         ans_clean: Optional[bool]
+        ans_api_err = False
         if not answerability_enabled:
             ans_clean = True  # 优雅降级：可回答性关闭 → 假设可回答
         else:
+            try:
+                ans_api_err = bool(pd.notna(ans_api_err_raw) and ans_api_err_raw == True)  # noqa: E712
+            except (ValueError, TypeError):
+                ans_api_err = False
             try:
                 if pd.notna(answerable) and answerable == True:  # noqa: E712
                     ans_clean = True
@@ -362,9 +600,14 @@ def assign_labels(
                 ans_clean = None
 
         sc_clean: Optional[bool]
+        sc_api_err = False
         if not shortcut_enabled:
             sc_clean = False  # 优雅降级：shortcut 关闭 → 假设非 shortcut
         else:
+            try:
+                sc_api_err = bool(pd.notna(sc_api_err_raw) and sc_api_err_raw == True)  # noqa: E712
+            except (ValueError, TypeError):
+                sc_api_err = False
             try:
                 if pd.notna(is_sc) and is_sc == True:  # noqa: E712
                     sc_clean = True
@@ -380,7 +623,13 @@ def assign_labels(
             labels.append(_LABEL_BAD)
             repair_types.append("unanswerable")
             continue
-        lbl, rt = _assign_one(bucket, ans_clean, sc_clean)
+        lbl, rt = _assign_one(
+            bucket,
+            ans_clean,
+            sc_clean,
+            shortcut_api_error=sc_api_err,
+            answerability_api_error=ans_api_err,
+        )
         labels.append(lbl)
         repair_types.append(rt)
 
@@ -492,6 +741,20 @@ def run_single_iteration(
         return empty, empty, empty
 
     input_df = input_df.reset_index(drop=True)
+    iter_fp = _compute_iter_fingerprint(
+        dataset,
+        iter_n,
+        input_df,
+        pass_k=pass_k,
+        shortcut_k=shortcut_k,
+        passk_enabled=passk_enabled,
+        answerability_enabled=answerability_enabled,
+        shortcut_enabled=shortcut_enabled,
+        repair_enabled=repair_enabled,
+        open_f1_threshold=open_f1_threshold,
+        clients=clients,
+    )
+    _validate_or_reset_iter_cache(out_dir, iter_fp, len(input_df), iter_n)
 
     # ── Phase B：pass@k 全量 ────────────────────────────────────────────────
     passk_path = out_dir / "passk.parquet"
@@ -502,17 +765,20 @@ def run_single_iteration(
         else:
             logger.info(f"[iter{iter_n}] 📊 Phase B: pass@k 评估 (k={pass_k})")
             passk_df = run_passk_on_df(input_df, dataset, k=pass_k, simple_client=clients["simple"], open_f1_threshold=open_f1_threshold)
+            passk_df["__row_idx"] = list(range(len(passk_df)))
             write_passk_parquet(passk_df, passk_path)
     else:
         # pass@k 关闭：不做难度分桶，所有样本按 partial（难度未知）走后续阶段
         logger.info(f"[iter{iter_n}] ⏭️  pass@k 已禁用，所有样本按 partial（难度未知）走后续判断")
         passk_df = pd.DataFrame({
             "sample_id": _derive_sample_ids(input_df),
+            "__row_idx": list(range(len(input_df))),
             "pass_at_k": pd.NA,
             "bucket": _BUCKET_PARTIAL,
         })
+    row_id_by_idx = {int(r_idx): sid for r_idx, sid in zip(passk_df["__row_idx"], passk_df["sample_id"])}
 
-    # ── Phase C：answerability（仅 partial + all_failed）─────────────────────
+    # ── Phase C：answerability（仅 partial + all_failed；跳过 api_error）────
     ans_path = out_dir / "answerability.parquet"
     if answerability_enabled:
         if ans_path.exists():
@@ -523,23 +789,27 @@ def run_single_iteration(
             if _SKIP_ANSWERABILITY_ON_ALL_PASSED:
                 ans_target_mask = passk_df["bucket"].isin([_BUCKET_PARTIAL, _BUCKET_ALL_FAILED])
             else:
-                ans_target_mask = pd.Series([True] * len(passk_df))
-            ans_target_idx = passk_df.index[ans_target_mask].tolist()
+                ans_target_mask = passk_df["bucket"] != _BUCKET_API_ERROR
+            ans_target_idx = [int(x) for x in passk_df.loc[ans_target_mask, "__row_idx"].tolist()]
             if len(ans_target_idx) > 0:
                 ans_subset = input_df.iloc[ans_target_idx].reset_index(drop=True)
                 ans_df = run_answerability_on_df(ans_subset, dataset, strong_client=clients["strong"])
+                # 绑定原始行位置 __row_idx 与权威 sample_id，防止缺失/重复 ID 导致子集行错位
+                ans_df["__row_idx"] = ans_target_idx
+                ans_df["sample_id"] = [row_id_by_idx[i] for i in ans_target_idx]
             else:
-                ans_df = pd.DataFrame(columns=["sample_id", "label", "reason", "answerable"])
-                logger.info(f"[iter{iter_n}] ⏭️  跳过 answerability (all_passed)")
+                ans_df = pd.DataFrame(columns=["sample_id", "label", "reason", "answerable", "__row_idx"])
+                logger.info(f"[iter{iter_n}] ⏭️  跳过 answerability (无 partial/all_failed)")
             write_answerability_parquet(ans_df, ans_path)
     else:
         # 可回答性关闭：优雅降级，assign_labels 与 Phase D 目标选取里假设全部可回答
         logger.info(f"[iter{iter_n}] ⏭️  answerability 已禁用，优雅降级：假设全部可回答")
-        ans_df = pd.DataFrame(columns=["sample_id", "label", "reason", "answerable"])
+        ans_df = pd.DataFrame(columns=["sample_id", "label", "reason", "answerable", "__row_idx"])
 
     # ── Phase D：shortcut 三探测（仅 partial + answerable）────────────────────
     shortcut_empty_cols = [
-        "sample_id", "no_story_pass", "no_question_pass", "no_options_pass", "is_shortcut",
+        "sample_id", "no_story_pass", "no_question_pass", "no_options_pass",
+        "is_shortcut", "shortcut_api_error", "__row_idx",
     ]
     shortcut_path = out_dir / "shortcut.parquet"
     if shortcut_enabled:
@@ -548,18 +818,23 @@ def run_single_iteration(
             logger.info(f"[iter{iter_n}] ⏭️  Phase D: 读取已有结果 ({len(shortcut_df)} rows)")
         else:
             logger.info(f"[iter{iter_n}] 🎯 Phase D: shortcut 检测")
-            partial_ids = set(passk_df.loc[passk_df["bucket"] == _BUCKET_PARTIAL, "sample_id"])
+            partial_idx = {
+                int(x) for x in passk_df.loc[passk_df["bucket"] == _BUCKET_PARTIAL, "__row_idx"].tolist()
+            }
             if answerability_enabled:
-                answerable_ids = (
-                    set(ans_df.loc[ans_df["answerable"] == True, "sample_id"])  # noqa: E712
-                    if not ans_df.empty else set()
-                )
-                target_ids = partial_ids & answerable_ids
+                if not ans_df.empty:
+                    if "__row_idx" not in ans_df.columns:
+                        raise ValueError("[Phase D] answerability.parquet 缺少 __row_idx 列")
+                    answerable_idx = {
+                        int(x) for x in ans_df.loc[ans_df["answerable"] == True, "__row_idx"].tolist()  # noqa: E712
+                    }
+                    sc_target_idx = sorted(partial_idx & answerable_idx)
+                else:
+                    sc_target_idx = []
             else:
-                target_ids = partial_ids  # 优雅降级：可回答性关闭 → 全部视为可回答
-            if len(target_ids) > 0:
-                mask = passk_df["sample_id"].isin(target_ids)
-                sc_subset = input_df.iloc[passk_df.index[mask].tolist()].reset_index(drop=True)
+                sc_target_idx = sorted(partial_idx)  # 优雅降级：可回答性关闭 → 全部视为可回答
+            if len(sc_target_idx) > 0:
+                sc_subset = input_df.iloc[sc_target_idx].reset_index(drop=True)
                 shortcut_df = run_shortcut_on_df(
                     sc_subset,
                     dataset,
@@ -570,6 +845,8 @@ def run_single_iteration(
                     dimensions=_SHORTCUT_DIMENSIONS,
                     open_f1_threshold=open_f1_threshold,
                 )
+                shortcut_df["__row_idx"] = sc_target_idx
+                shortcut_df["sample_id"] = [row_id_by_idx[i] for i in sc_target_idx]
             else:
                 shortcut_df = pd.DataFrame(columns=shortcut_empty_cols)
                 logger.info(f"[iter{iter_n}] ⏭️  跳过 shortcut (无 partial+answerable)")
@@ -715,32 +992,46 @@ def run_filter_loop(
         out_dir = _iter_dir(split_root, iter_n)
         summary_path = out_dir / "summary.json"
 
-        # iter 级断点：整轮已完成，跳过
-        if summary_path.exists():
-            with open(summary_path, encoding="utf-8") as _f:
-                cached_summary = json.load(_f)
-            iters_run += 1
-            label_counts_by_iter.append({
-                "iter": iter_n,
-                "total": cached_summary.get("total", 0),
-                "label_counts": cached_summary.get("label_counts", {}),
-                "bad_reason_counts": cached_summary.get("bad_reason_counts", {}),
-            })
-            total_keep += int(cached_summary.get("keep_pool_count", 0))
-            labels_path = out_dir / "labels.parquet"
-            last_labels_df = pd.read_parquet(labels_path) if labels_path.exists() else pd.DataFrame()
-            last_out_dir = out_dir
-            repaired_path = out_dir / "repaired.parquet"
-            if repaired_path.exists():
-                _rep = normalize_df(pd.read_parquet(repaired_path))
-                current_input_df = _rep if not _rep.empty else None
-            else:
-                current_input_df = None
-            if current_input_df is None:
-                logger.info(f"⏭️  [loop] iter={iter_n} 已完成（无修复产出），提前终止")
-                break
-            logger.info(f"⏭️  [loop] iter={iter_n} 已完成，跳过，传递 {len(current_input_df)} 条修复样本")
-            continue
+        # iter 级断点：仅当 summary.json 存在且 iter_meta 指纹与当前输入/配置一致时跳过
+        if current_input_df is not None and not current_input_df.empty and summary_path.exists():
+            expected_fp = _compute_iter_fingerprint(
+                dataset,
+                iter_n,
+                current_input_df,
+                pass_k=pass_k,
+                shortcut_k=shortcut_k,
+                passk_enabled=passk_enabled,
+                answerability_enabled=answerability_enabled,
+                shortcut_enabled=shortcut_enabled,
+                repair_enabled=repair_enabled,
+                open_f1_threshold=open_f1_threshold,
+                clients=clients,
+            )
+            if _is_iter_cache_compatible(out_dir, expected_fp, len(current_input_df)):
+                with open(summary_path, encoding="utf-8") as _f:
+                    cached_summary = json.load(_f)
+                iters_run += 1
+                label_counts_by_iter.append({
+                    "iter": iter_n,
+                    "total": cached_summary.get("total", 0),
+                    "label_counts": cached_summary.get("label_counts", {}),
+                    "bad_reason_counts": cached_summary.get("bad_reason_counts", {}),
+                })
+                total_keep += int(cached_summary.get("keep_pool_count", 0))
+                labels_path = out_dir / "labels.parquet"
+                last_labels_df = pd.read_parquet(labels_path) if labels_path.exists() else pd.DataFrame()
+                last_out_dir = out_dir
+                repaired_path = out_dir / "repaired.parquet"
+                if repaired_path.exists():
+                    _rep = normalize_df(pd.read_parquet(repaired_path))
+                    current_input_df = _rep if not _rep.empty else None
+                else:
+                    current_input_df = None
+                if current_input_df is None:
+                    logger.info(f"⏭️  [loop] iter={iter_n} 已完成（无修复产出），提前终止")
+                    break
+                logger.info(f"⏭️  [loop] iter={iter_n} 已完成，跳过，传递 {len(current_input_df)} 条修复样本")
+                continue
 
         if current_input_df is None or current_input_df.empty:
             logger.info(f"⚠️  [loop] iter={iter_n} 无输入，提前终止")
@@ -799,8 +1090,18 @@ def run_filter_loop(
         })
         total_keep += int(len(keep_df))
 
+    # 清理本次未运行到的尾部陈旧 eval_iter* 目录（防止上一次更长迭代的残留被 finalize 静默混入）
+    for stale_iter_dir in split_root.glob("eval_iter*"):
+        if not stale_iter_dir.is_dir():
+            continue
+        suffix = stale_iter_dir.name.replace("eval_iter", "")
+        if suffix.isdigit() and int(suffix) > iters_run:
+            shutil.rmtree(stale_iter_dir, ignore_errors=True)
+            logger.info(f"[{dataset}/{split_stem}] 清理过期轮次目录: {stale_iter_dir.name}")
+
     summary = {
         "split": split_stem,
+        "split_fingerprint": _compute_split_fingerprint(split_file, max_iter, config, clients=clients),
         "iters_run": iters_run,
         "max_iter": max_iter,
         "label_counts_by_iter": label_counts_by_iter,
@@ -819,7 +1120,7 @@ def run_filter_loop_all_splits(
     """遍历数据集所有 split 文件，逐个运行 run_filter_loop。
 
     Returns:
-        汇总 dict {dataset, splits_run, total_keep_pool}
+        汇总 dict {dataset, splits_run, failed_splits, total_splits, total_keep_pool, split_summaries}
     """
     dataset_dir = Path(config["input_root"]) / dataset
     split_files = sorted(dataset_dir.glob("*.parquet")) if dataset_dir.exists() else []
@@ -828,22 +1129,27 @@ def run_filter_loop_all_splits(
 
     clients = _build_clients()
     splits_run = 0
+    failed_splits = 0
+    failed_split_names: List[str] = []
     total_keep = 0
     split_summaries: List[Dict[str, Any]] = []
 
     for split_file in split_files:
         split_root = _split_dir(config["output_root"], dataset, split_file.stem)
         split_summary_path = split_root / "filter_summary.json"
-        # split 级断点：整个 split 已完成，跳过
+        expected_split_fp = _compute_split_fingerprint(split_file, max_iter, config, clients=clients)
+        # split 级断点：仅当输入与配置指纹一致时跳过
         if split_summary_path.exists():
             try:
                 with open(split_summary_path, encoding="utf-8") as _f:
                     cached_split = json.load(_f)
-                splits_run += 1
-                total_keep += cached_split.get("total_keep_pool", 0)
-                split_summaries.append(cached_split)
-                logger.info(f"⏭️  [{split_file.stem}] 已完成，跳过")
-                continue
+                if cached_split.get("split_fingerprint") == expected_split_fp:
+                    splits_run += 1
+                    total_keep += cached_split.get("total_keep_pool", 0)
+                    split_summaries.append(cached_split)
+                    logger.info(f"⏭️  [{split_file.stem}] 已完成且指纹一致，跳过")
+                    continue
+                logger.warning(f"[{split_file.stem}] split 缓存指纹变化或为旧格式，重新运行")
             except Exception:
                 pass  # 读取失败则重新跑该 split
         try:
@@ -853,12 +1159,16 @@ def run_filter_loop_all_splits(
             split_summaries.append(split_summary)
         except Exception as e:
             import traceback
+            failed_splits += 1
+            failed_split_names.append(split_file.stem)
             logger.error(f"[{dataset}/{split_file.stem}] 处理失败: {e}")
             logger.error(traceback.format_exc())
 
     summary = {
         "dataset": dataset,
         "splits_run": splits_run,
+        "failed_splits": failed_splits,
+        "failed_split_names": failed_split_names,
         "total_splits": len(split_files),
         "total_keep_pool": total_keep,
         "split_summaries": split_summaries,
@@ -866,7 +1176,10 @@ def run_filter_loop_all_splits(
     overall_path = Path(config["output_root"]) / "_intermediate" / dataset / "filter_summary.json"
     _write_json(summary, overall_path)
     logger.info(f"\n{'='*60}")
-    logger.info(f"🎉 [{dataset}] 全部完成! splits={splits_run}/{len(split_files)} total_keep={total_keep}")
+    logger.info(
+        f"🎉 [{dataset}] 全部完成! splits={splits_run}/{len(split_files)} "
+        f"failed={failed_splits} total_keep={total_keep}"
+    )
     logger.info(f"{'='*60}\n")
     return summary
 
@@ -888,26 +1201,58 @@ def run_finalize(dataset: str, config: Dict[str, Any]) -> Path:
     if not ds_root.exists():
         raise FileNotFoundError(f"未找到评估输出目录: {ds_root}")
 
-    split_dirs = sorted([p for p in ds_root.glob("split_*") if p.is_dir()])
+    # 若本轮已写出数据集级 filter_summary.json，仅汇总当前有效 split（忽略已被移出输入目录的旧 split_* 残留）。
+    overall_summary_path = ds_root / "filter_summary.json"
+    allowed_split_names: Optional[set] = None
+    if overall_summary_path.exists():
+        try:
+            overall = json.loads(overall_summary_path.read_text(encoding="utf-8"))
+            if isinstance(overall.get("split_summaries"), list):
+                allowed_split_names = {
+                    f"split_{entry['split']}"
+                    for entry in overall["split_summaries"]
+                    if isinstance(entry, dict) and entry.get("split")
+                }
+        except Exception:
+            allowed_split_names = None
+
+    split_dirs = sorted([
+        p for p in ds_root.glob("split_*")
+        if p.is_dir() and (allowed_split_names is None or p.name in allowed_split_names)
+    ])
     if not split_dirs:
-        raise FileNotFoundError(f"{ds_root} 下未找到 split_* 目录")
+        raise FileNotFoundError(f"{ds_root} 下未找到有效的 split_* 目录")
 
     keep_frames: List[pd.DataFrame] = []
 
     for split_root in split_dirs:
+        max_valid_iter: Optional[int] = None
+        split_sum_path = split_root / "filter_summary.json"
+        if split_sum_path.exists():
+            try:
+                ss = json.loads(split_sum_path.read_text(encoding="utf-8"))
+                if isinstance(ss.get("iters_run"), int):
+                    max_valid_iter = int(ss["iters_run"])
+            except Exception:
+                max_valid_iter = None
+
         iter_dirs = sorted(
             [p for p in split_root.glob("eval_iter*") if p.is_dir()],
             key=lambda p: int(p.name.replace("eval_iter", "") or 0),
         )
         for iter_dir in iter_dirs:
+            suffix = iter_dir.name.replace("eval_iter", "")
+            if not suffix.isdigit():
+                continue
+            iter_n = int(suffix)
+            if max_valid_iter is not None and (iter_n < 1 or iter_n > max_valid_iter):
+                continue
             labels_path = iter_dir / "labels.parquet"
             if not labels_path.exists():
                 continue
             labels_df = pd.read_parquet(labels_path)
             if labels_df.empty:
                 continue
-
-            iter_n = int(iter_dir.name.replace("eval_iter", ""))
 
             # 加载对应的原始输入（不重新采样）
             if iter_n == 1:
@@ -936,7 +1281,23 @@ def run_finalize(dataset: str, config: Dict[str, Any]) -> Path:
 
             keep_rows = input_df.loc[keep_mask.values].copy()
             keep_rows["__sample_id"] = labels_df.loc[keep_mask, "sample_id"].values
+            keep_rows["__split"] = split_root.name
             keep_rows["__iter"] = iter_n
+            keep_rows["__content_hash"] = [
+                hashlib.sha1(
+                    json.dumps(
+                        {
+                            "story": row.get("story", ""),
+                            "question": row.get("question", ""),
+                            "answer": row.get("answer", {}),
+                        },
+                        sort_keys=True,
+                        ensure_ascii=False,
+                        default=str,
+                    ).encode("utf-8")
+                ).hexdigest()
+                for _, row in keep_rows.iterrows()
+            ]
             keep_frames.append(keep_rows)
 
     # 最终数据集保存到显眼的 datasets/ 目录
@@ -950,8 +1311,11 @@ def run_finalize(dataset: str, config: Dict[str, Any]) -> Path:
         return out_path
 
     merged = pd.concat(keep_frames, ignore_index=True)
-    merged = merged.drop_duplicates(subset="__sample_id", keep="last")
-    merged = merged.drop(columns=["__sample_id", "__iter"], errors="ignore").reset_index(drop=True)
+    # 按 (split, sample_id, content_hash) 去重，既过滤精确重复又避免碰撞 ID 误删不同样本
+    merged = merged.drop_duplicates(subset=["__split", "__sample_id", "__content_hash"], keep="last")
+    merged = merged.drop(
+        columns=["__sample_id", "__iter", "__split", "__content_hash"], errors="ignore"
+    ).reset_index(drop=True)
     merged.to_parquet(out_path, index=False)
     logger.info(f"[finalize] {dataset} → {out_path} rows={len(merged)}")
     return out_path

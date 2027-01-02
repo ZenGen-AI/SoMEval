@@ -70,6 +70,7 @@ def main() -> int:
         return 2
 
     logging.info(f"开始过滤 {len(datasets)} 个数据集: {datasets}")
+    had_errors = False
 
     for dataset in datasets:
         logging.info(f"\n{'='*60}")
@@ -80,15 +81,26 @@ def main() -> int:
             summary = run_filter_loop_all_splits(
                 dataset=dataset, max_iter=config["max_iter"], config=config
             )
+            failed_splits = int(summary.get("failed_splits", 0) or 0)
+            splits_run = int(summary.get("splits_run", 0) or 0)
             logging.info(
-                f"[{dataset}] filter 完成 — splits={summary['splits_run']}/{summary['total_splits']} "
-                f"total_keep={summary['total_keep_pool']}"
+                f"[{dataset}] filter 完成 — splits={splits_run}/{summary['total_splits']} "
+                f"failed={failed_splits} total_keep={summary['total_keep_pool']}"
             )
+            if failed_splits > 0 or splits_run == 0:
+                had_errors = True
+                logging.error(
+                    f"[{dataset}] filter 存在失败 split: splits_run={splits_run}, failed_splits={failed_splits}"
+                )
+                if splits_run == 0:
+                    continue
         except FileNotFoundError as e:
-            logging.warning(f"[{dataset}] 跳过（找不到数据文件）: {e}")
+            had_errors = True
+            logging.error(f"[{dataset}] 找不到数据文件: {e}")
             continue
         except Exception as e:
             import traceback
+            had_errors = True
             logging.error(f"[{dataset}] filter 失败: {e}")
             logging.error(f"完整错误堆栈:\n{traceback.format_exc()}")
             continue
@@ -97,8 +109,10 @@ def main() -> int:
             out_path = run_finalize(dataset=dataset, config=config)
             logging.info(f"[{dataset}] finalize 完成 — train_set → {out_path}")
         except FileNotFoundError as e:
-            logging.warning(f"[{dataset}] finalize 跳过（无评估结果）: {e}")
+            had_errors = True
+            logging.error(f"[{dataset}] finalize 失败（无评估结果）: {e}")
         except Exception as e:
+            had_errors = True
             logging.error(f"[{dataset}] finalize 失败: {e}")
 
     logging.info(f"\n{'='*60}")
@@ -110,9 +124,10 @@ def main() -> int:
         save_summary_report(config["output_root"], datasets, report_path)
         logging.info(f"汇总报告已生成: {report_path}")
     except Exception as e:
+        had_errors = True
         logging.error(f"生成汇总报告失败: {e}")
 
-    return 0
+    return 1 if had_errors else 0
 
 
 if __name__ == "__main__":

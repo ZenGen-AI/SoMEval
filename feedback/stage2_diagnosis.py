@@ -15,9 +15,11 @@
         dimension_coverage.json
 """
 
+import hashlib
 import json
 import logging
 import math
+import random
 import re
 import sys
 from pathlib import Path
@@ -126,7 +128,10 @@ def _load_bad_cases_from_file(
             samples[idx].append(rec)
 
     bad_cases: List[Dict[str, Any]] = []
+    any_has_is_correct = False
     for sample_idx, recs in sorted(samples.items()):
+        if any("is_correct" in r for r in recs):
+            any_has_is_correct = True
         any_wrong = any(not r.get("is_correct", True) for r in recs)
         if not any_wrong:
             continue
@@ -147,6 +152,11 @@ def _load_bad_cases_from_file(
             "_wrong_reasoning": str(reasoning).strip(),
             "_gold_answer":     str(first_wrong.get("gold_answer", "")).strip(),
         })
+    if samples and not any_has_is_correct:
+        logger.warning(
+            f"    ⚠️  {prediction_path} 不含 is_correct 字段，旧版加载器无法识别错题；"
+            f"请先运行 Stage 1 生成 bad_cases.jsonl"
+        )
     return bad_cases
 
 
@@ -156,25 +166,25 @@ def allocate_reports_by_dimension(
     dim_counts: Dict[str, int],
     total_reports: int,
     dim_totals: Optional[Dict[str, int]] = None,
+    dim_weights: Optional[Dict[str, float]] = None,
 ) -> Dict[str, int]:
     """按维度错误率（或错误数量比例）分配报告配额，总和精确等于 total_reports。
 
-    若提供 dim_totals（每个维度的总样本数），则用维度内部错误率作为权重：
-        weight[dim] = dim_counts[dim] / dim_totals[dim]
-    否则 fallback 到原逻辑：用 bad case 数量占总 bad case 的比例。
-
-    Args:
-        dim_counts: 每个维度的 bad case 数量
-        total_reports: 总报告数（target_samples / samples_per_report）
-        dim_totals: 每个维度的总样本数（来自 Stage 1 的 dim_stats.json）
-
-    Returns:
-        每个维度分配的报告数，总和 = total_reports
+    优先级：
+      1. dim_weights（例如 Stage 1 的 dim_stats[dim]["error_rate"]，避免跨模型 repeat 重复计入分子）
+      2. dim_totals（weight[dim] = dim_counts[dim] / dim_totals[dim]）
+      3. fallback：按 bad case 数量占总 bad case 的比例。
     """
     if not dim_counts or total_reports <= 0:
         return {}
 
-    if dim_totals:
+    if dim_weights is not None:
+        weights = {dim: max(0.0, float(dim_weights.get(dim, 0.0))) for dim in dim_counts}
+        total_weight = sum(weights.values())
+        if total_weight == 0:
+            weights = {dim: 1.0 for dim in dim_counts}
+            total_weight = float(len(dim_counts))
+    elif dim_totals:
         weights = {
             dim: (count / dim_totals[dim]) if dim_totals.get(dim, 0) > 0 else 0.0
             for dim, count in dim_counts.items()
@@ -232,28 +242,37 @@ def sample_bad_cases_weighted(
     bad_cases: List[Dict[str, Any]],
     n_samples: int,
     random_seed: int = 42,
+    allow_replacement: bool = False,
 ) -> List[Dict[str, Any]]:
-    """按 _difficulty 加权采样 bad case（difficulty 越高，被选中概率越大）"""
-    import random
-    random.seed(random_seed)
+    """按 _difficulty 加权采样 bad case（使用独立 RNG，避免污染全局随机状态）。"""
+    if not bad_cases or n_samples <= 0:
+        return []
+    rng = random.Random(random_seed)
+
+    weights = [max(0.0, float(case.get("_difficulty", 1))) for case in bad_cases]
+    total_weight = sum(weights)
+    if total_weight <= 0:
+        weights = [1.0] * len(bad_cases)
+        total_weight = float(len(bad_cases))
+    norm_weights = [w / total_weight for w in weights]
 
     if n_samples >= len(bad_cases):
-        return bad_cases
-
-    weights = [float(case.get("_difficulty", 1)) for case in bad_cases]
-    total_weight = sum(weights)
-    if total_weight == 0:
-        weights = [1.0] * len(bad_cases)
+        if not allow_replacement:
+            return list(bad_cases)
+        # 先覆盖全部去重样本，再按难度有放回补足，确保报告配额与实际产出一致
+        extra = n_samples - len(bad_cases)
+        population = list(range(len(bad_cases)))
+        extra_indices = rng.choices(population, weights=norm_weights, k=extra)
+        return list(bad_cases) + [bad_cases[i] for i in extra_indices]
 
     # 不放回加权采样
     population = list(range(len(bad_cases)))
-    norm_weights = [w / sum(weights) for w in weights]
-    chosen_indices = []
+    chosen_indices: List[int] = []
     seen = set()
     attempts = 0
     while len(chosen_indices) < n_samples and attempts < n_samples * 10:
         attempts += 1
-        idx = random.choices(population, weights=norm_weights, k=1)[0]
+        idx = rng.choices(population, weights=norm_weights, k=1)[0]
         if idx not in seen:
             seen.add(idx)
             chosen_indices.append(idx)
@@ -354,26 +373,61 @@ def run_stage2_dimension_diagnosis(
     if len(dim_counts) > 5:
         logger.info(f"       ... 还有 {len(dim_counts) - 5} 个维度")
 
-    # 尝试读取 Stage 1 生成的 dim_stats.json，用维度内部错误率作为权重
-    dim_totals = None
+    # 尝试读取 Stage 1 生成的 dim_stats.json，直接用去重后的维度内部错误率作为权重
+    dim_weights = None
     dim_stats_path = stage1_dir / "dim_stats.json"
     if dim_stats_path.exists():
         with open(dim_stats_path, encoding="utf-8") as f:
             dim_stats = json.load(f)
-        dim_totals = {dim: v["total"] for dim, v in dim_stats.items()}
-        logger.info(f"    📈 使用维度错误率分配报告配额")
+        dim_weights = {
+            dim: float(v.get("error_rate", 0.0))
+            for dim, v in dim_stats.items()
+            if isinstance(v, dict)
+        }
+        logger.info("    📈 使用维度错误率分配报告配额")
 
     # 按维度错误率（或 fallback 到 bad case 数量比例）分配报告配额
-    allocations = allocate_reports_by_dimension(dim_counts, total_reports, dim_totals=dim_totals)
+    allocations = allocate_reports_by_dimension(dim_counts, total_reports, dim_weights=dim_weights)
     logger.info(f"    📊 报告分配: 总计 {sum(allocations.values())} 份")
 
-    # 落盘维度覆盖率
+    # 计算输入指纹（含内容摘要 + 配额 + 诊断模型名），避免切换模型或输入变化后误复用旧的 dimension_reports.jsonl
+    input_bytes = prediction_path.read_bytes()
+    model_name_for_fp = str((synthesis_llm_config or {}).get("model_name") or "")
+    input_fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "dataset": dataset_name,
+                "path": str(prediction_path.resolve()),
+                "content_sha256": hashlib.sha256(input_bytes).hexdigest(),
+                "model_name": model_name_for_fp,
+                "total_reports": total_reports,
+                "bad_cases_per_report": bad_cases_per_report,
+                "allocations": allocations,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
     coverage_path = out_dir / "dimension_coverage.json"
+    prev_fingerprint = None
+    if coverage_path.exists():
+        try:
+            prev_fingerprint = json.loads(coverage_path.read_text(encoding="utf-8")).get("input_fingerprint")
+        except Exception:
+            prev_fingerprint = None
+
+    # 落盘维度覆盖率
     coverage_path.write_text(
         json.dumps(
-            {"dim_counts": dim_counts, "allocations": allocations,
-             "total_reports": sum(allocations.values())},
-            ensure_ascii=False, indent=2,
+            {
+                "dim_counts": dim_counts,
+                "allocations": allocations,
+                "total_reports": sum(allocations.values()),
+                "input_fingerprint": input_fingerprint,
+            },
+            ensure_ascii=False,
+            indent=2,
         ),
         encoding="utf-8",
     )
@@ -382,26 +436,50 @@ def run_stage2_dimension_diagnosis(
     all_prompts: List[str] = []
     all_meta: List[Dict[str, Any]] = []
 
-    # 读取已有报告，跳过已完成的 (dimension, case_idx) 对
+    # 读取已有非 fallback 报告；无指纹的旧缓存或指纹变化一律重建，并清理损坏行。
     existing_pairs: set = set()
+    kept_lines: List[str] = []
+    had_fallback_lines = False
+    had_bad_lines = False
     if reports_path.exists():
-        with open(reports_path, encoding="utf-8") as _f:
-            for _line in _f:
-                if _line.strip():
+        if prev_fingerprint != input_fingerprint:
+            logger.warning("    ⚠️  bad_cases/配额已变化或为旧版无指纹缓存，重建 dimension_reports.jsonl")
+            reports_path.unlink()
+        else:
+            with open(reports_path, encoding="utf-8") as _f:
+                for _line in _f:
+                    if not _line.strip():
+                        continue
                     try:
                         _rec = json.loads(_line)
+                        if _rec.get("_is_fallback"):
+                            had_fallback_lines = True
+                            continue
                         _m = _rec.get("_meta", {})
                         existing_pairs.add((_m.get("dimension"), _m.get("case_idx")))
+                        kept_lines.append(_line.rstrip("\n"))
                     except Exception:
-                        pass
-        if existing_pairs:
-            logger.info(f"    ⏭️  已有 {len(existing_pairs)} 份报告，只生成缺失的")
+                        had_bad_lines = True
+            if had_fallback_lines or had_bad_lines:
+                # 剔除失败的 fallback 与损坏 JSON 行，避免 Stage 3 读取崩溃。
+                reports_path.write_text(
+                    ("\n".join(kept_lines) + "\n") if kept_lines else "",
+                    encoding="utf-8",
+                )
+            if existing_pairs:
+                logger.info(f"    ⏭️  已有 {len(existing_pairs)} 份有效报告，只生成缺失的")
 
     for dim, n_reports in allocations.items():
         dim_cases = dimension_groups.get(dim, [])
-        # 需要采样的总 bad case 数 = 报告数 × 每报告输入条数
+        if not dim_cases:
+            continue
+        # 需要采样的总 bad case 数 = 报告数 × 每报告输入条数（不足时按难度有放回补足）
         n_to_sample = n_reports * bad_cases_per_report
-        sampled_cases = sample_bad_cases_weighted(dim_cases, n_to_sample)
+        sampled_cases = sample_bad_cases_weighted(
+            dim_cases,
+            n_to_sample,
+            allow_replacement=(n_to_sample > len(dim_cases)),
+        )
 
         for report_idx in range(n_reports):
             if (dim, report_idx) in existing_pairs:
@@ -440,7 +518,7 @@ def run_stage2_dimension_diagnosis(
         batch_meta = all_meta[batch_start: batch_start + batch_size]
 
         raw_results = client.batch_generate_structure(
-            batch_prompts, DimensionDiagnosisReport, desc="诊断中"
+            batch_prompts, DimensionDiagnosisReport, desc="诊断中", mode="create"
         )
 
         with open(reports_path, "a", encoding="utf-8") as f:

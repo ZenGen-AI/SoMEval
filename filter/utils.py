@@ -1,16 +1,18 @@
 """filter 共享工具函数。"""
 
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import logging
 
 import pandas as pd
+
+from src.evaluation.protocols import DEFAULT_SCORING_VERSION
 
 logger = logging.getLogger(__name__)
 
 
 def resolve_sample_id(row: Any, fallback_idx: int) -> str:
-    """从 row 的 meta.id 提取 sample_id，如果不存在则使用 row_{idx}。
+    """从 row 的 meta.id 提取 sample_id，保留整型 0；缺失或空白时回退 row_{idx}。
 
     Args:
         row: DataFrame row 或 dict
@@ -22,8 +24,10 @@ def resolve_sample_id(row: Any, fallback_idx: int) -> str:
     meta = row.get("meta")
     if isinstance(meta, dict):
         sid = meta.get("id")
-        if sid:
-            return str(sid)
+        if sid is not None and not isinstance(sid, bool):
+            sid_str = str(sid).strip()
+            if sid_str:
+                return sid_str
     return f"row_{fallback_idx}"
 
 
@@ -63,53 +67,53 @@ def is_correct_open(
     correct_answers: List[str],
     meta: Any = None,
     threshold: float = DEFAULT_OPEN_F1_THRESHOLD,
+    scoring_version: int = DEFAULT_SCORING_VERSION,
 ) -> bool:
     """判断 open 题答案是否正确：模型输出与任一参考答案的 F1 >= 阈值。
 
-    复用 src.evaluation.open_judge.max_f1（SQuAD 式归一化，中文按字、英文按词），
-    按样本 meta.lang / meta.language 选分词方式，与 eval 侧 open_judge=f1 一致。
-
-    Args:
-        response: LLM 响应对象（取 response.content 作为模型输出文本）
-        correct_answers: 参考答案文本列表（open 题的 correct_answers）
-        meta: 样本 meta，用于判定语言（zh 走按字 F1）
-        threshold: F1 阈值，>= 该值判对
-
-    Returns:
-        是否正确
+    默认按 scoring_version=2 复用 eval 侧 F1 判分链路：
+    - 拦截 finish_reason == "length" 的截断输出（直接判错）；
+    - 先用 extract_final_answer 抽取最终答案（支持剥离 <think> 与嵌套 \\boxed{}）；
+    - 调用 max_f1(..., scoring_version=scoring_version) 归一化中英文标点与缩写。
     """
     from src.evaluation.lang import get_sample_lang
     from src.evaluation.open_judge import max_f1
+    from src.evaluation.prompts import extract_final_answer
 
     if response is None or response.content is None:
         return False
-    pred = str(response.content).strip()
+    if scoring_version >= 2 and getattr(response, "finish_reason", None) == "length":
+        return False
+    pred = extract_final_answer(response.content, scoring_version=scoring_version).strip()
     golds = [str(c) for c in (correct_answers or []) if str(c).strip()]
     if not pred or not golds:
         return False
     lang = get_sample_lang(meta)
-    return max_f1(pred, golds, lang) >= threshold
+    return max_f1(pred, golds, lang, scoring_version=scoring_version) >= threshold
 
 
-def is_correct_mcq(prompt_type: str, response: Any, correct_letters: List[str]) -> bool:
-    """判断 MCQ 答案是否正确。
+def is_correct_mcq(
+    prompt_type: str,
+    response: Any,
+    correct_letters: List[str],
+    options: Optional[Dict[str, str]] = None,
+    scoring_version: int = DEFAULT_SCORING_VERSION,
+) -> bool:
+    """判断 MCQ 答案是否正确（默认 scoring_version=2，透传 options 并拦截截断输出）。
 
     仅用于 mcq_single / mcq_multi。open 题请改用 is_correct_open（F1 判分）——
     open 题没有选项字母，correct_letters 恒为空，旧的“子串包含”分支已废弃。
-
-    Args:
-        prompt_type: "mcq_single" / "mcq_multi"
-        response: LLM 响应对象
-        correct_letters: 正确答案的字母列表
-
-    Returns:
-        是否正确
     """
     from src.evaluation.prompts import extract_prediction_value
 
     if response is None or response.content is None:
         return False
-    pred = extract_prediction_value(prompt_type, response)
+    pred = extract_prediction_value(
+        prompt_type,
+        response,
+        scoring_version=scoring_version,
+        options=options,
+    )
     if prompt_type == "mcq_single":
         return pred in correct_letters
     if prompt_type == "mcq_multi":

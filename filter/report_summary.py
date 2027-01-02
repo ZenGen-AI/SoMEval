@@ -64,8 +64,8 @@ def generate_summary_report(output_root: str, datasets: List[str]) -> str:
 
                 # 每轮的标签分布
                 lines.append("\n**各轮标签分布**:\n")
-                lines.append("| 轮次 | 总数 | easy | hard | medium | shortcut | bad | unfixable |\n")
-                lines.append("|------|------|------|------|--------|----------|-----|----------|\n")
+                lines.append("| 轮次 | 总数 | easy | hard | medium | shortcut | bad | api_error | unfixable |\n")
+                lines.append("|------|------|------|------|--------|----------|-----|-----------|----------|\n")
 
                 for iter_info in split_sum.get("label_counts_by_iter", []):
                     iter_n = iter_info["iter"]
@@ -77,11 +77,12 @@ def generate_summary_report(output_root: str, datasets: List[str]) -> str:
                     medium = labels.get("medium", 0)
                     shortcut = labels.get("shortcut", 0)
                     bad = labels.get("bad", 0)
+                    api_error = labels.get("api_error", 0)
                     unfixable = labels.get("unfixable", 0)
 
                     lines.append(
                         f"| iter{iter_n} | {total} | {easy} | {hard} | {medium} | "
-                        f"{shortcut} | {bad} | {unfixable} |\n"
+                        f"{shortcut} | {bad} | {api_error} | {unfixable} |\n"
                     )
 
                 # bad 细分原因明细（仅在存在 bad 时展示）
@@ -96,8 +97,8 @@ def generate_summary_report(output_root: str, datasets: List[str]) -> str:
             lines.append(f"- **迭代轮数**: {summary.get('iters_run', 0)}/{summary.get('max_iter', 0)}\n")
 
             lines.append("\n**各轮标签分布**:\n")
-            lines.append("| 轮次 | 总数 | easy | hard | medium | shortcut | bad | unfixable |\n")
-            lines.append("|------|------|------|------|--------|----------|-----|----------|\n")
+            lines.append("| 轮次 | 总数 | easy | hard | medium | shortcut | bad | api_error | unfixable |\n")
+            lines.append("|------|------|------|------|--------|----------|-----|-----------|----------|\n")
 
             for iter_info in summary.get("label_counts_by_iter", []):
                 iter_n = iter_info["iter"]
@@ -109,11 +110,12 @@ def generate_summary_report(output_root: str, datasets: List[str]) -> str:
                 medium = labels.get("medium", 0)
                 shortcut = labels.get("shortcut", 0)
                 bad = labels.get("bad", 0)
+                api_error = labels.get("api_error", 0)
                 unfixable = labels.get("unfixable", 0)
 
                 lines.append(
                     f"| iter{iter_n} | {total} | {easy} | {hard} | {medium} | "
-                    f"{shortcut} | {bad} | {unfixable} |\n"
+                    f"{shortcut} | {bad} | {api_error} | {unfixable} |\n"
                 )
 
             lines.append(f"\n- **保留样本数 (hard+medium)**: {summary.get('total_keep_pool', 0)}\n")

@@ -39,19 +39,21 @@ def load_config(config_path: str) -> dict:
     return load_yaml_config(config_path)
 
 
-def run_pipeline(config_path: str):
+def run_pipeline(config_path: str) -> int:
     config = load_config(config_path)
 
     stage = config.get("stage", "all")
     max_bad_cases = config.get("max_bad_cases", 0)
 
     output_path = Path(config["output_path"])
-    synthesis_llm_config = config["synthesis_model"]
+    synthesis_llm_config = config.get("synthesis_model") or {}
     model_name = synthesis_llm_config.get("model_name", "unknown")
 
     if stage not in ("all", "load", "diagnose", "synth", "dedupe"):
         raise ValueError(f"Unknown feedback stage: {stage}")
     if stage in ("all", "diagnose", "synth"):
+        if not synthesis_llm_config:
+            raise ValueError(f"synthesis_model is required for stage={stage!r}")
         synthesis_llm_config = resolve_model_config(synthesis_llm_config)
 
     # ── 数据集列表 ────────────────────────────────────────────────────────────
@@ -76,6 +78,7 @@ def run_pipeline(config_path: str):
     predictions_root = config.get("predictions_root", "results")
 
     all_stats = {}
+    had_errors = False
 
     # ── Stage 1: 加载 bad case ───────────────────────────────────────────────
     if stage in ("all", "load"):
@@ -84,11 +87,13 @@ def run_pipeline(config_path: str):
         logger.info(f"{'='*70}")
         from feedback.stage1_load_predictions import load_bad_cases_from_predictions
 
+        stage1_loaded = 0
         for ds_info in synthesis_datasets:
             ds = ds_info["name"]
             models = ds_info.get("models", [])
             if not models:
-                logger.warning(f"  ⚠️  [{ds}] 未配置模型，跳过")
+                had_errors = True
+                logger.error(f"  ❌ [{ds}] 未配置模型，无法加载预测结果")
                 continue
             try:
                 logger.info(f"  📂 [{ds}] 从 {len(models)} 个模型收集错题...")
@@ -103,10 +108,14 @@ def run_pipeline(config_path: str):
                 with open(bc_file, encoding="utf-8") as f:
                     n = sum(1 for _ in f)
                 all_stats.setdefault(ds, {})["bad_cases"] = n
+                stage1_loaded += 1
                 logger.info(f"  ✅ [{ds}] 收集到 {n} 道错题")
             except Exception as e:
+                had_errors = True
                 logger.error(f"  ❌ [{ds}] 加载失败: {e}")
                 traceback.print_exc()
+        if stage1_loaded == 0:
+            had_errors = True
 
     # ── Stage 2: 维度诊断 ─────────────────────────────────────────────────────
     if stage in ("all", "diagnose"):
@@ -119,6 +128,7 @@ def run_pipeline(config_path: str):
             ds = ds_info["name"]
             bad_cases_dir = output_path / "_intermediate" / "bad_cases" / ds
             if not bad_cases_dir.exists():
+                had_errors = True
                 logger.warning(f"  ⚠️  [{ds}] 未找到错题目录，跳过诊断")
                 continue
 
@@ -147,6 +157,7 @@ def run_pipeline(config_path: str):
                 all_stats.setdefault(ds, {})["reports"] = n_reports
                 logger.info(f"  ✅ [{ds}] 生成 {n_reports} 份诊断报告")
             except Exception as e:
+                had_errors = True
                 logger.error(f"  ❌ [{ds}] 诊断失败: {e}")
                 traceback.print_exc()
 
@@ -162,24 +173,21 @@ def run_pipeline(config_path: str):
             reports_dir = output_path / "_intermediate" / "diagnosis_reports" / ds
 
             if not reports_dir.exists():
+                had_errors = True
                 logger.warning(f"  ⚠️  [{ds}] 未找到诊断报告目录，跳过合成")
                 continue
 
-            # 诊断报告路径查找逻辑：
-            # 1. 优先查找 reports_dir/bad_cases/dimension_reports.jsonl
-            # 2. 其次查找 reports_dir/dimension_reports.jsonl
-            # 3. 如果都不存在，查找 reports_dir 下的第一个子目录
-            # 这样处理是为了兼容不同版本的输出结构
-            report_path = reports_dir / "bad_cases" / "dimension_reports.jsonl"
+            # 诊断报告路径查找：优先新版 reports_dir/dimension_reports.jsonl，再兼容旧版 bad_cases/ 或子目录。
+            report_path = reports_dir / "dimension_reports.jsonl"
             if not report_path.exists():
-                report_path = reports_dir / "dimension_reports.jsonl"
+                report_path = reports_dir / "bad_cases" / "dimension_reports.jsonl"
                 if not report_path.exists():
-                    sub_dirs = [p for p in reports_dir.iterdir() if p.is_dir()]
+                    sub_dirs = sorted(p for p in reports_dir.iterdir() if p.is_dir())
                     if sub_dirs:
-                        reports_dir = sub_dirs[0]
-                        report_path = reports_dir / "dimension_reports.jsonl"
+                        report_path = sub_dirs[0] / "dimension_reports.jsonl"
 
             if not report_path.exists():
+                had_errors = True
                 logger.warning(f"  ⚠️  [{ds}] 未找到诊断报告文件，跳过合成")
                 continue
 
@@ -192,7 +200,7 @@ def run_pipeline(config_path: str):
 
             try:
                 out_path = run_stage3_synthesis(
-                    reports_dir=str(reports_dir.parent if report_path.parent.name == "bad_cases" else reports_dir),
+                    reports_dir=str(report_path.parent),
                     dataset_name=ds,
                     synthesis_llm_config=synthesis_llm_config,
                     samples_per_report=samples_per_report,
@@ -207,6 +215,7 @@ def run_pipeline(config_path: str):
                     all_stats.setdefault(ds, {})["synthesized_raw"] = n_synth
                     logger.info(f"  ✅ [{ds}] 生成 {n_synth} 条候选数据")
             except Exception as e:
+                had_errors = True
                 logger.error(f"  ❌ [{ds}] 合成失败: {e}")
                 traceback.print_exc()
 
@@ -232,6 +241,7 @@ def run_pipeline(config_path: str):
             output_path=output_path,
         )
     except Exception as e:
+        had_errors = True
         logger.error(f"生成汇总报告失败: {e}")
 
     logger.info(f"\n{'='*70}")
@@ -242,14 +252,14 @@ def run_pipeline(config_path: str):
         for key, val in st.items():
             logger.info(f"    • {key}: {val}")
     logger.info(f"{'='*70}\n")
-
+    return 1 if had_errors else 0
 
 
 def main():
     parser = argparse.ArgumentParser(description="SoMEval 数据合成流水线")
     parser.add_argument("--config", default="feedback/config.yaml", help="配置文件路径")
     args = parser.parse_args()
-    run_pipeline(args.config)
+    sys.exit(run_pipeline(args.config))
 
 
 if __name__ == "__main__":

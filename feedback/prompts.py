@@ -460,7 +460,8 @@ def build_batch_diagnosis_prompt(
         gold = str(case.get("_gold_answer", "")).strip()
 
         if len(actual_prompt) > 1500:
-            actual_prompt = actual_prompt[:1300] + "\n...[truncated]"
+            # 保留首部背景与尾部问题+选项，避免截断把题干/选项完全裁掉
+            actual_prompt = actual_prompt[:700] + "\n...[middle truncated]...\n" + actual_prompt[-750:]
         if wrong_reasoning and len(wrong_reasoning) > 800:
             wrong_reasoning = wrong_reasoning[:700] + "\n...[truncated]"
 
@@ -687,10 +688,20 @@ def build_stage2_generation_from_report_prompt(
     primary_op = str(report.get("primary_cognitive_operation", "belief_state_update"))
 
     n_wrong = fmt["n_wrong"]
-    if n_wrong == 0:
+    if dataset_name == "EmoBench":
+        format_specific_rules = (
+            "Provide 1 correct_answer and 2-5 wrong emotion options in wrong_answer_1..wrong_answer_5 "
+            "(leave unused wrong_answer slots as empty strings)."
+        )
+    elif dataset_name == "FanToM":
+        format_specific_rules = (
+            "For binary types (beliefQAs/factQA/*_binary) fill correct_answer and wrong_answer; "
+            "for list types (answerabilityQA_list/infoAccessibilityQA_list) fill correct_names and wrong_names."
+        )
+    elif n_wrong == 0:
         format_specific_rules = "This is open-ended — do NOT include Wrong_Answer field."
     elif n_wrong == "variable":
-        format_specific_rules = "Put all answer options (including correct) in Meta.choice_texts. Correct_Answer must exactly match one of the choice_texts values."
+        format_specific_rules = "Provide 1 correct_answer and the required wrong_answer options matching the JSON structure above."
     elif n_wrong is None:
         format_specific_rules = "Embed all answer options (A/B/C/D) inside the Question text."
     else:
@@ -703,7 +714,7 @@ def build_stage2_generation_from_report_prompt(
         "Do NOT use obviously absurd or unrelated distractors.",
     )
 
-    if previous_question is not None:
+    if previous_question:
         prev_str = json.dumps(previous_question, indent=2, ensure_ascii=False)
         retry_feedback = (
             "## ⚠ RETRY — Previous Attempt Was Too Easy\n"

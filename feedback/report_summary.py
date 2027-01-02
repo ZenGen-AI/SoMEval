@@ -39,20 +39,23 @@ def generate_summary_report(
             f"| {st.get('synth_dropped_internal', '-')} |"
         )
 
-    # 合成样本文件统计
-    # 输出路径：{output_path}/synth_clean/{dataset}/synthetic*.parquet
+    # 合成样本文件统计（优先扫描新版 datasets/<DS>.parquet，兼容旧版 synth_clean/<DS>/synthetic*.parquet）
     lines.append("\n## 合成输出文件\n")
+    datasets_root = output_path / "datasets"
     synth_clean_root = output_path / "synth_clean"
     any_file = False
     for ds in dataset_names:
+        found: List[Path] = []
+        v3_parquet = datasets_root / f"{ds}.parquet"
+        if v3_parquet.exists():
+            found.append(v3_parquet)
         ds_clean_dir = synth_clean_root / ds
-        if not ds_clean_dir.exists():
-            continue
-        parquet_files = sorted(ds_clean_dir.glob("synthetic*.parquet"))
-        if parquet_files:
+        if ds_clean_dir.exists():
+            found.extend(sorted(ds_clean_dir.glob("synthetic*.parquet")))
+        if found:
             any_file = True
             lines.append(f"**{ds}**:")
-            for pf in parquet_files:
+            for pf in found:
                 lines.append(f"  - `{pf}`")
     if not any_file:
         lines.append("*(暂无合成输出文件)*")

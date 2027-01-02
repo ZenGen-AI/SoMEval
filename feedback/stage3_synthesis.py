@@ -5,6 +5,7 @@ Stage 3：从维度诊断报告合成新样本
 保存为与 train_data parquet 一致的格式（小写 story/question/answer/meta）。
 """
 
+import hashlib
 import json
 import logging
 import random
@@ -30,20 +31,68 @@ from .prompts import (
 logger = logging.getLogger(__name__)
 
 
+# 定位末尾最后一个完整 A..D 选项序列（支持中英文标点后直接接 A. 且不被题干中的 "Room A." / "Ph.D." 误截断）
+_OPT_A_START_RE = re.compile(r"(?:^|(?<=[\s？?：:。！!，,；;)\）]))(?<![A-Za-z])A[.．)）、]\s*")
+_SEQ_ABCD_FROM_START_RE = re.compile(
+    r"^A[.．)）、]\s*(.+?)\s+"
+    r"(?<![A-Za-z])B[.．)）、]\s*(.+?)\s+"
+    r"(?<![A-Za-z])C[.．)）、]\s*(.+?)\s+"
+    r"(?<![A-Za-z])D[.．)）、]\s*(.+?)\s*$",
+    re.DOTALL,
+)
+_INLINE_OPT_RE = re.compile(
+    r'(?:^|[\s？?：:。！!，,；;)\）])(?<![A-Za-z])([A-D])[.．)）、]\s*(.*?)'
+    r'(?=(?:[\s？?：:。！!，,；;)\）])(?<![A-Za-z])[A-D][.．)）、]|$)',
+    re.DOTALL,
+)
+
+
+def _find_last_abcd_block(q_text: str):
+    """从末尾向左寻找最后一个完整 A..D 选项块，返回 (start_pos, options_map) 或 None。"""
+    starts = [m.start() for m in _OPT_A_START_RE.finditer(q_text)]
+    for pos in reversed(starts):
+        m = _SEQ_ABCD_FROM_START_RE.match(q_text[pos:])
+        if m:
+            return pos, {
+                "A": m.group(1).strip(),
+                "B": m.group(2).strip(),
+                "C": m.group(3).strip(),
+                "D": m.group(4).strip(),
+            }
+    return None
+
+
 def _parse_options_from_question(q_text: str, correct_letter: str):
     """从内嵌选项的 question 文本中解析正确答案和错误答案文本。
 
-    支持 'A. ...' 或 'A．...' 格式（中英文句点）。
+    支持 'A. ...' / 'A．...' / 'A) ...' / 'A、...' 格式，兼容中文标点后无空格接 A. 且不被缩写/Room A. 截断。
     返回 (correct_text, wrong_texts)。
     """
     correct_letter = correct_letter.strip().upper()
     options_map: dict = {}
-    pattern = re.compile(r'(?<![A-Za-z])([A-D])[.．]\s*(.*?)(?=\s*[A-D][.．]|$)', re.DOTALL)
-    for m in pattern.finditer(q_text):
-        options_map[m.group(1)] = m.group(2).strip()
-    correct_text = options_map.get(correct_letter, correct_letter)
-    wrong_texts = [v for k, v in sorted(options_map.items()) if k != correct_letter]
+    found = _find_last_abcd_block(q_text)
+    if found is not None:
+        _, options_map = found
+    else:
+        for m in _INLINE_OPT_RE.finditer(q_text):
+            options_map[m.group(1)] = m.group(2).strip()
+    correct_text = options_map.get(correct_letter, "")
+    wrong_texts = [v for k, v in sorted(options_map.items()) if k != correct_letter and v]
     return correct_text, wrong_texts
+
+
+def _strip_inline_options(q_text: str) -> str:
+    """去掉题干末尾内嵌的 A..D 选项段，与 _parse_options_from_question 共用同一末尾定位结果。"""
+    found = _find_last_abcd_block(q_text)
+    if found is not None:
+        pos, _ = found
+        stem = q_text[:pos].strip()
+        return stem or q_text.strip()
+    m = _INLINE_OPT_RE.search(q_text)
+    if not m:
+        return q_text.strip()
+    stem = q_text[: m.start()].strip()
+    return stem or q_text.strip()
 
 
 # ============ 数据合成Schema ============
@@ -69,15 +118,23 @@ class ToMBenchQuestionFlat(BaseModel):
     def to_storage_dict(self, synthesis_diagnosis=None) -> dict:
         q_text = self.question
         correct_text, wrong_texts = _parse_options_from_question(q_text, self.correct_letter)
+        # 严格校验 A-D 四项完整且去重后至少 3 个有效干扰项，拒绝残缺选项污染训练集。
+        unique_wrong = [w for w in dict.fromkeys(wrong_texts) if w != correct_text]
+        if not correct_text or len(unique_wrong) < 3:
+            raise ValueError(
+                f"Failed to parse complete A-D options for ToMBench question "
+                f"(correct_letter={self.correct_letter!r}, parsed_wrong={len(unique_wrong)})"
+            )
         return {
             "story": self.story,
-            "question": q_text,
+            "question": _strip_inline_options(q_text),
             "answer": {
                 "correct_answers": [correct_text],
-                "wrong_answers": wrong_texts,
+                "wrong_answers": unique_wrong,
             },
             "meta": {
                 "id": self.meta_id,
+                "ability": self.meta_ability,
                 "condition_type": "",
                 "dimension": [self.meta_ability],
             },
@@ -145,6 +202,12 @@ class BigToMQuestionFlat(BaseModel):
     )
 
     def to_storage_dict(self, synthesis_diagnosis=None) -> dict:
+        cond = str(self.meta_condition_type or "").strip()
+        dim_val = (
+            cond
+            if cond in ("true_belief", "false_belief", "true_control", "false_control")
+            else str(self.meta_dimension or "first_order")
+        )
         return {
             "story": self.story_full,
             "question": self.question,
@@ -154,8 +217,9 @@ class BigToMQuestionFlat(BaseModel):
             },
             "meta": {
                 "id": self.meta_id,
-                "condition_type": self.meta_condition_type,
-                "dimension": [self.meta_dimension],
+                "condition_type": cond,
+                "dimension": [dim_val],
+                "belief_order": self.meta_dimension,
             },
         }
 
@@ -197,12 +261,39 @@ class EmoBenchQuestionFlat(BaseModel):
     meta_dimension: str = Field(
         description="Measured dimension, e.g. 'emotion_attribution'"
     )
+    meta_subset: str = Field(
+        default="",
+        description="Optional subset ('emotional_understanding' or 'emotional_application')"
+    )
+    meta_language: str = Field(
+        default="",
+        description="Optional language code ('en' or 'zh'); auto-detected from text if omitted"
+    )
 
     def to_storage_dict(self, synthesis_diagnosis=None) -> dict:
         wrong_answers = [self.wrong_answer_1, self.wrong_answer_2]
         for w in [self.wrong_answer_3, self.wrong_answer_4, self.wrong_answer_5]:
             if w.strip():
                 wrong_answers.append(w)
+        raw_subset = str(self.meta_subset or "").strip()
+        if raw_subset in ("emotional_understanding", "emotional_application"):
+            subset = raw_subset
+        elif raw_subset.upper() == "EU":
+            subset = "emotional_understanding"
+        elif raw_subset.upper() == "EA":
+            subset = "emotional_application"
+        else:
+            subset = (
+                "emotional_understanding"
+                if str(self.meta_question_subtype or "").strip().lower() in ("emotion", "cause")
+                else "emotional_application"
+            )
+        raw_lang = str(self.meta_language or "").strip().lower()
+        if raw_lang in ("zh", "en"):
+            language = raw_lang
+        else:
+            has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in f"{self.story_full}{self.question}")
+            language = "zh" if has_cjk else "en"
         return {
             "story": self.story_full,
             "question": self.question,
@@ -212,8 +303,13 @@ class EmoBenchQuestionFlat(BaseModel):
             },
             "meta": {
                 "id": self.meta_id,
+                "subset": subset,
+                "language": language,
                 "condition_type": "",
                 "dimension": [self.meta_dimension],
+                "question_subtype": self.meta_question_subtype,
+                "coarse_category": self.meta_coarse_category,
+                "finegrained_category": self.meta_finegrained_category,
             },
         }
 
@@ -269,18 +365,23 @@ class FanToMQuestionFlat(BaseModel):
         description="Question type: beliefQAs, factQA, answerabilityQAs_binary, "
                     "infoAccessibilityQAs_binary, answerabilityQA_list, or infoAccessibilityQA_list"
     )
+    meta_order: int = Field(
+        default=1,
+        description="Belief order (1 for first-order, 2 for second-order, etc.)"
+    )
 
     def to_storage_dict(self, synthesis_diagnosis=None) -> dict:
         if self.meta_question_type in _FANTOM_LIST_TYPES:
-            answer = {
-                "correct_answers": self.correct_names,
-                "wrong_answers": self.wrong_names,
-            }
+            correct = [str(x).strip() for x in (self.correct_names or []) if str(x).strip()]
+            wrong = [str(x).strip() for x in (self.wrong_names or []) if str(x).strip()]
+            answer = {"correct_answers": correct, "wrong_answers": wrong}
         else:
-            answer = {
-                "correct_answers": [self.correct_answer] if self.correct_answer else [],
-                "wrong_answers": [self.wrong_answer] if self.wrong_answer else [],
-            }
+            correct = [self.correct_answer.strip()] if str(self.correct_answer or "").strip() else []
+            wrong = [self.wrong_answer.strip()] if str(self.wrong_answer or "").strip() else []
+            answer = {"correct_answers": correct, "wrong_answers": wrong}
+        if not answer["correct_answers"]:
+            raise ValueError(f"FanToM synthesized sample missing correct_answers (type={self.meta_question_type})")
+        snippet_id = str(self.meta_id).split("__")[0] if self.meta_id else ""
         return {
             "story": self.story_full,
             "question": self.question,
@@ -290,6 +391,9 @@ class FanToMQuestionFlat(BaseModel):
                 "condition_type": "",
                 "dimension": [self.meta_question_type],
                 "question_type": self.meta_question_type,
+                "order": int(self.meta_order),
+                "short_context": self.story_summary or "",
+                "snippet_id": snippet_id,
             },
         }
 
@@ -354,6 +458,7 @@ class HiToMQuestionFlat(BaseModel):
             },
             "meta": {
                 "id": self.meta_id,
+                "order": self.meta_order,
                 "condition_type": "",
                 "dimension": ["belief"],
             },
@@ -423,7 +528,10 @@ class SoMBenchQ2Flat(BaseModel):
     meta_length_mode: str = Field(default="long")
 
     def to_storage_dict(self, synthesis_diagnosis=None) -> dict:
-        correct = list(self.correct_answers or [])
+        correct = [str(c).strip() for c in (self.correct_answers or []) if str(c).strip()]
+        wrong = [str(w).strip() for w in (self.wrong_answers or []) if str(w).strip()]
+        if not correct or not wrong:
+            raise ValueError(f"SoMBench Q2 缺少有效答案或干扰项: dim={self.meta_dim}")
         if len(correct) < 2:
             logger.warning(
                 f"SoMBench Q2 正确项 <2（{len(correct)}），会被反推成 mcq_single: dim={self.meta_dim}"
@@ -433,7 +541,7 @@ class SoMBenchQ2Flat(BaseModel):
             "question": self.question,
             "answer": {
                 "correct_answers": correct,
-                "wrong_answers": list(self.wrong_answers or []),
+                "wrong_answers": wrong,
             },
             "meta": _sm_meta(self.meta_dim, self.meta_perspective, self.meta_domain,
                              self.meta_length_mode, "Q2"),
@@ -454,9 +562,9 @@ class SoMBenchQ3Flat(BaseModel):
     meta_length_mode: str = Field(default="long")
 
     def to_storage_dict(self, synthesis_diagnosis=None) -> dict:
-        cv = str(self.correct_verdict).strip()
+        cv = str(self.correct_verdict or "").strip().strip("。.，,!！?？\"'“”")
         if cv not in _SM_VERDICTS:
-            cv = "无法确定"
+            raise ValueError(f"SoMBench Q3 非法 verdict={self.correct_verdict!r}，拒绝静默改写为'无法确定'")
         wrong = [v for v in _SM_VERDICTS if v != cv]  # 另两个判定作干扰
         return {
             "story": self.story,
@@ -482,6 +590,8 @@ class SoMBenchQ4Flat(BaseModel):
 
     def to_storage_dict(self, synthesis_diagnosis=None) -> dict:
         pts = [str(p).strip() for p in (self.reference_points or []) if str(p).strip()]
+        if not pts:
+            raise ValueError(f"SoMBench Q4 缺少参考要点 reference_points: dim={self.meta_dim}")
         return {
             "story": self.story,
             "question": self.question,
@@ -529,6 +639,7 @@ def synthesize_from_reports(
     existing_pairs: Optional[set] = None,
     batch_size: int = 10,
     output_file: Optional[Path] = None,
+    model_slug: str = "",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """从维度级诊断报告合成新样本，每份报告生成 samples_per_report 条题目。
 
@@ -542,6 +653,7 @@ def synthesize_from_reports(
         max_retries: 生成失败时最多重试次数
         batch_size: 每批并发请求数，每批完成后立即写盘
         output_file: 若提供，每批完成后追加写入该文件
+        model_slug: 合成模型安全标识，写入 meta.id 防止多模型合成 ID 碰撞
 
     Returns:
         (synthesized_data, stats) 元组
@@ -550,7 +662,8 @@ def synthesize_from_reports(
         logger.warning("No reports provided for synthesis")
         return [], {"total_reports": 0, "total_target": 0, "succeeded": 0, "failed": 0}
 
-    output_schema = SYNTHESIS_SCHEMA_REGISTRY.get(dataset_name, _FallbackSynthesisOutput)
+    # 与 prompts.py 对齐：未注册数据集默认使用 SocialIQASynthesisOutput，保证产出标准存储 schema。
+    output_schema = SYNTHESIS_SCHEMA_REGISTRY.get(dataset_name, SocialIQASynthesisOutput)
 
     def _schema_for_report(r_idx: int):
         """SoMBench 按 report 的 qtype 选 schema；其余数据集恒用 output_schema。
@@ -580,6 +693,10 @@ def synthesize_from_reports(
     last_failed: Dict[Tuple[int, int], Dict[str, Any]] = {}
     generation_attempts: Dict[Tuple[int, int], int] = {p: 0 for p in pending_pairs}
 
+    # 客户端跨重试轮次复用，避免每轮重复创建连接池。
+    client = runner.create_llm_client(synthesis_llm_config) if pending_pairs else None
+    id_prefix = f"synthetic_{dataset_name.lower()}_{model_slug}" if model_slug else f"synthetic_{dataset_name.lower()}"
+
     for round_idx in range(max_retries):
         if not pending_pairs:
             break
@@ -599,7 +716,6 @@ def synthesize_from_reports(
         ]
 
         success_this_round = 0
-        client = runner.create_llm_client(synthesis_llm_config)
         for batch_start in range(0, len(gen_prompts), batch_size):
             batch_prompts = gen_prompts[batch_start: batch_start + batch_size]
             batch_pairs = pending_pairs[batch_start: batch_start + batch_size]
@@ -614,14 +730,16 @@ def synthesize_from_reports(
                 for schema, idxs in groups.items():
                     sub = client.batch_generate_structure(
                         [batch_prompts[i] for i in idxs], schema,
-                        desc=f"Synthesizing {dataset_name}[{schema.__name__}]"
+                        desc=f"Synthesizing {dataset_name}[{schema.__name__}]",
+                        mode="create",
                     )
                     for i, res in zip(idxs, sub):
                         gen_results_raw[i] = res
             else:
                 gen_results_raw = client.batch_generate_structure(
                     batch_prompts, output_schema,
-                    desc=f"Synthesizing {dataset_name}"
+                    desc=f"Synthesizing {dataset_name}",
+                    mode="create",
                 )
 
             batch_new: List[Dict[str, Any]] = []
@@ -631,25 +749,29 @@ def synthesize_from_reports(
                 r = resp.content if resp else None
                 if r is not None and hasattr(r, 'questions') and r.questions:
                     q = r.questions[0]
-                    if hasattr(q, "to_storage_dict"):
-                        q_dict = q.to_storage_dict()
-                    else:
-                        q_dict = q if isinstance(q, dict) else dict(q)
-                        q_dict.setdefault("meta", {})
+                    try:
+                        if hasattr(q, "to_storage_dict"):
+                            q_dict = q.to_storage_dict()
+                        else:
+                            q_dict = q if isinstance(q, dict) else dict(q)
+                            q_dict.setdefault("meta", {})
+                    except (ValueError, KeyError, TypeError) as exc:
+                        logger.warning(f"  Synthesized item rejected for {pair}: {exc}")
+                        continue
 
                     meta = q_dict.get("meta", {})
                     if isinstance(meta, dict):
-                        meta["id"] = f"synthetic_{dataset_name.lower()}_{r_idx:03d}_{s_idx}"
+                        meta["id"] = f"{id_prefix}_{r_idx:03d}_{s_idx}"
                         meta.setdefault("history", [])
-                        # 写入语言标记，保证中文合成样本回流 eval/filter 时
-                        # 能被 get_sample_lang 识别并走中文路径。
-                        meta["lang"] = str((reports[r_idx].get("_meta") or {}).get("lang") or "en")
+                        # 写入语言标记（同时兼容 lang 与 EmoBench 的 language 字段）。
+                        rep_lang = str((reports[r_idx].get("_meta") or {}).get("lang") or "en")
+                        meta["lang"] = rep_lang
+                        if dataset_name == "EmoBench":
+                            meta.setdefault("language", rep_lang)
 
                     results[pair] = q_dict
                     batch_new.append(q_dict)
                     success_this_round += 1
-                else:
-                    last_failed[pair] = {}
 
             if output_file is not None and batch_new:
                 output_file.parent.mkdir(parents=True, exist_ok=True)
@@ -752,34 +874,97 @@ def run_stage3_synthesis(
                 continue
             reports.append(json.loads(line))
 
+    safe_model = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(model_name or "unknown_model"))
+    output_file = Path(output_dir) / dataset_name / f"candidates_{safe_model}.jsonl"
+    meta_file = output_file.with_suffix(".meta.json")
+
     if not reports:
-        logger.warning("  No reports found, skipping synthesis")
+        logger.warning("  No reports found, skipping synthesis and clearing stale candidates")
+        if output_file.exists():
+            output_file.unlink()
+        if meta_file.exists():
+            meta_file.unlink()
         return None
 
     logger.info(f"  Loaded {len(reports)} dimension reports")
 
-    # 读取已有候选文件，提取已完成的 (r_idx, s_idx) 对
-    safe_model = model_name.replace("/", "_").replace(":", "_").replace(" ", "_")
-    output_file = Path(output_dir) / dataset_name / f"candidates_{safe_model}.jsonl"
+    # 读取已有候选文件，校验报告指纹 + 模型 slug + samples_per_report，防止复用过期报告/旧模型候选。
+    reports_bytes = reports_path.read_bytes()
+    synth_fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "dataset": dataset_name,
+                "model_slug": safe_model,
+                "samples_per_report": samples_per_report,
+                "reports_sha256": hashlib.sha256(reports_bytes).hexdigest(),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    prev_fingerprint = None
+    if meta_file.exists():
+        try:
+            prev_fingerprint = json.loads(meta_file.read_text(encoding="utf-8")).get("synth_fingerprint")
+        except Exception:
+            prev_fingerprint = None
+
+    expected_prefix = f"synthetic_{dataset_name.lower()}_{safe_model}_"
+    id_pattern = re.compile(rf"^{re.escape(expected_prefix)}(\d+)_(\d+)$")
     existing_pairs: set = set()
     if output_file.exists():
-        with open(output_file, encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    item = json.loads(line)
-                    mid = item.get("meta", {}).get("id", "")
-                    m = re.match(r'synthetic_\w+_(\d+)_(\d+)$', mid)
-                    if m:
-                        existing_pairs.add((int(m.group(1)), int(m.group(2))))
-                except Exception:
-                    pass
-        if existing_pairs:
-            logger.info(f"  ⏭️  已有 {len(existing_pairs)} 条候选，只生成缺失的")
+        if prev_fingerprint != synth_fingerprint:
+            logger.warning(f"  ⚠️  [{dataset_name}] 诊断报告或合成参数已变更（或旧版无指纹缓存），重建 {output_file.name}")
+            output_file.unlink()
+        else:
+            valid_lines: List[str] = []
+            had_bad_lines = False
+            with open(output_file, encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        item = json.loads(line)
+                        mid = str((item.get("meta") or {}).get("id", ""))
+                        m = id_pattern.match(mid)
+                        if m:
+                            existing_pairs.add((int(m.group(1)), int(m.group(2))))
+                            valid_lines.append(line.rstrip("\n"))
+                        else:
+                            had_bad_lines = True
+                    except Exception:
+                        had_bad_lines = True
+            if had_bad_lines:
+                output_file.write_text(
+                    ("\n".join(valid_lines) + "\n") if valid_lines else "",
+                    encoding="utf-8",
+                )
+            if existing_pairs:
+                logger.info(f"  ⏭️  已有 {len(existing_pairs)} 条有效候选，只生成缺失的")
 
-    total_target = len(reports) * samples_per_report
-    if len(existing_pairs) >= total_target:
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    meta_file.write_text(
+        json.dumps(
+            {
+                "dataset": dataset_name,
+                "model_slug": safe_model,
+                "samples_per_report": samples_per_report,
+                "synth_fingerprint": synth_fingerprint,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    target_pairs = {
+        (r_idx, s_idx)
+        for r_idx in range(len(reports))
+        for s_idx in range(samples_per_report)
+    }
+    total_target = len(target_pairs)
+    if target_pairs.issubset(existing_pairs):
         logger.info(f"  ⏭️  [{dataset_name}] 所有 {total_target} 条已生成，跳过合成")
         return output_file
 
@@ -792,6 +977,7 @@ def run_stage3_synthesis(
         existing_pairs=existing_pairs,
         batch_size=batch_size,
         output_file=output_file,
+        model_slug=safe_model,
     )
 
     if not synthesized:
